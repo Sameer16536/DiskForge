@@ -137,7 +137,7 @@ func LoadConfig() (*Config, error) {
 	}
 
 	// Override service name and environment from primary config
-	mainConfig.Observability.ServiceName = "customzip"
+	mainConfig.Observability.ServiceName = "diskforge"
 	mainConfig.Observability.Environment = mainConfig.Primary.Env
 
 	// Validate observability config

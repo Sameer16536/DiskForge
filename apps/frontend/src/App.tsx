@@ -69,7 +69,7 @@ function App() {
         <div className="mx-auto flex max-w-7xl flex-col justify-between gap-4 px-6 py-4 lg:flex-row lg:items-center">
           <div>
             <h1 className="text-lg font-semibold tracking-tight text-white">
-              CustomZip Storage &amp; Archive Studio
+              DiskForge
             </h1>
             <p className="text-xs text-slate-400">
               Disk space analyzer, smart junk cleaner, sequential RAR extractor, and Defender scanner

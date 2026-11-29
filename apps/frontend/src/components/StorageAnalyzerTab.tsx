@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-const STORAGE_CACHE_KEY = "customzip.storage.lastReport";
+const STORAGE_CACHE_KEY = "diskforge.storage.lastReport";
 
 interface StorageAnalyzerTabProps {
   drives?: DiskVolumeInfo[];

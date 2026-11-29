@@ -1,6 +1,6 @@
-# CustomZip — Storage & Archive Studio
+# DiskForge
 
-CustomZip is a Windows-first **disk space analyzer, smart junk cleaner, low-storage sequential `.rar` extractor/combiner, and antivirus + static binary inspector** built in **Go** (`apps/backend`) and **React + TypeScript + Tailwind CSS** (`apps/frontend`) on top of `go-boilerplate`.
+DiskForge is a Windows-first **disk space analyzer, smart junk cleaner, low-storage sequential `.rar` extractor/combiner, and antivirus + static binary inspector** built in **Go** (`apps/backend`) and **React + TypeScript + Tailwind CSS** (`apps/frontend`) on top of `go-boilerplate`.
 
 It runs in **Standalone Mode** by default — no PostgreSQL or Redis setup is required to run locally.
 
@@ -59,11 +59,11 @@ bun install
 ### 2. Build & Start the Go Backend
 ```powershell
 cd apps/backend
-go build -o customzip-server.exe ./cmd/go-boilerplate
-.\customzip-server.exe serve
+go build -o diskforge-server.exe ./cmd/go-boilerplate
+.\diskforge-server.exe serve
 ```
 The backend listens on `http://localhost:8080` by default.
-> **Note:** To inspect or restore Windows Defender's Quarantine store from the UI, start `.\customzip-server.exe serve` from an **Administrator** PowerShell. Normal scanning, storage analysis, junk cleaning, and `.rar` extraction do **not** require Administrator privileges.
+> **Note:** To inspect or restore Windows Defender's Quarantine store from the UI, start `.\diskforge-server.exe serve` from an **Administrator** PowerShell. Normal scanning, storage analysis, junk cleaning, and `.rar` extraction do **not** require Administrator privileges.
 
 ### 3. Start the Frontend Dashboard
 In a second terminal:
