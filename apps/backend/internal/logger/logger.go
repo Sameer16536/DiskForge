@@ -87,45 +87,38 @@ func NewLoggerWithService(cfg *config.ObservabilityConfig, loggerService *Logger
 	}
 
 	// Don't set global level - let each logger have its own level
-	zerolog.TimeFieldFormat = "2006-01-02 15:04:05"
+	zerolog.TimeFieldFormat = time.RFC3339Nano
 	zerolog.ErrorStackMarshaler = pkgerrors.MarshalStack
 
-	var writer io.Writer
-
-	// Setup base writer
-	var baseWriter io.Writer
+	var stdoutWriter io.Writer
 	if cfg.IsProduction() && cfg.Logging.Format == "json" {
-		// In production, write to stdout
-		baseWriter = os.Stdout
-
-		// Wrap with New Relic zerologWriter for log forwarding in production
+		baseWriter := os.Stdout
 		if loggerService != nil && loggerService.nrApp != nil {
-			nrWriter := zerologWriter.New(baseWriter, loggerService.nrApp)
-			writer = nrWriter
+			stdoutWriter = zerologWriter.New(baseWriter, loggerService.nrApp)
 		} else {
-			writer = baseWriter
+			stdoutWriter = baseWriter
 		}
 	} else {
-		// Development mode - use console writer
-		consoleWriter := zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: "2006-01-02 15:04:05"}
-		writer = consoleWriter
+		// Development/local mode - human-friendly console output on stdout
+		stdoutWriter = zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: "2006-01-02 15:04:05"}
 	}
 
-	// Open and tee to the persistent maintenance log file (JSON lines) if configured.
-	// Side effect: creates parent directories for cfg.Logging.FilePath if they do not exist.
-	// If opening the log file fails, we fall back to stdout/console and emit a warning rather than crashing.
+	writer := stdoutWriter
+
+	// Open and tee pure JSON lines to the persistent maintenance log file if configured,
+	// so MaintenanceLogsTab and log parsers always receive clean JSON regardless of stdout format.
 	if cfg.Logging.FilePath != "" {
 		if dir := filepath.Dir(cfg.Logging.FilePath); dir != "" && dir != "." {
-			_ = os.MkdirAll(dir, 0o755)
+			_ = os.MkdirAll(dir, 0o750)
 		}
-		f, err := os.OpenFile(cfg.Logging.FilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := os.OpenFile(cfg.Logging.FilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not open maintenance log file %q: %v\n", cfg.Logging.FilePath, err)
 		} else {
 			if loggerService != nil {
 				loggerService.logFile = f
 			}
-			writer = io.MultiWriter(writer, f)
+			writer = zerolog.MultiLevelWriter(stdoutWriter, f)
 		}
 	}
 

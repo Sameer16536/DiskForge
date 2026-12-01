@@ -6,9 +6,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Sameer16536/go-boilerplate/internal/validation"
 	"github.com/rs/zerolog"
 )
 
@@ -40,7 +42,19 @@ type JunkScanRequest struct {
 }
 
 // Validate implements validation.Validatable.
-func (r *JunkScanRequest) Validate() error { return nil }
+func (r *JunkScanRequest) Validate() error {
+	trimmed := strings.TrimSpace(r.ExtraPath)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.ContainsRune(trimmed, '\x00') || strings.HasPrefix(trimmed, `\\`) {
+		return validation.CustomValidationErrors{{
+			Field:   "extra_path",
+			Message: "invalid or UNC network path is not allowed",
+		}}
+	}
+	return nil
+}
 
 // JunkScanReport summarizes all discovered junk/temp cleanup opportunities.
 type JunkScanReport struct {
@@ -62,7 +76,10 @@ type DeleteJunkRequest struct {
 // Validate ensures either AutoSafeOnly is true or at least one path is provided.
 func (r *DeleteJunkRequest) Validate() error {
 	if !r.AutoSafeOnly && len(r.Paths) == 0 {
-		return fmt.Errorf("either auto_safe_only=true or at least one path is required")
+		return validation.CustomValidationErrors{{
+			Field:   "paths",
+			Message: "either auto_safe_only=true or at least one path is required",
+		}}
 	}
 	return nil
 }
@@ -96,6 +113,10 @@ type CleanupService struct {
 
 // NewCleanupService constructs a CleanupService bound to the maintenance logger.
 func NewCleanupService(logger *zerolog.Logger) *CleanupService {
+	if logger == nil {
+		nop := zerolog.Nop()
+		logger = &nop
+	}
 	return &CleanupService{logger: logger}
 }
 
@@ -135,7 +156,10 @@ func (c *CleanupService) ScanJunk(ctx context.Context, req JunkScanRequest) (*Ju
 	}
 
 	if strings.TrimSpace(req.ExtraPath) != "" {
-		stale := c.scanStaleTempFiles(ctx, req.ExtraPath)
+		stale, staleErr := c.scanStaleTempFiles(ctx, req.ExtraPath)
+		if staleErr != nil {
+			return nil, staleErr
+		}
 		for _, item := range stale {
 			totalBytes += item.SizeBytes
 			suggestions = append(suggestions, item)
@@ -194,16 +218,16 @@ func (c *CleanupService) DeleteJunk(ctx context.Context, req DeleteJunkRequest) 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		absPath, err := filepath.Abs(rawPath)
-		if err != nil || isProtectedSystemRoot(absPath) {
+		validatedPath, err := validateCleanTarget(rawPath)
+		if err != nil {
 			report.Results = append(report.Results, DeleteJunkResult{
 				Path:  rawPath,
-				Error: "refused to delete protected or invalid system path",
+				Error: err.Error(),
 			})
 			continue
 		}
 
-		res := c.cleanPath(absPath)
+		res := c.cleanPath(ctx, validatedPath)
 		report.Results = append(report.Results, res)
 		report.TotalFreed += res.FreedBytes
 		report.DeletedFiles += res.DeletedFiles
@@ -232,10 +256,14 @@ type junkCandidate struct {
 
 // defaultJunkCandidates returns standard Windows temporary, crash-dump, and cache locations.
 func (c *CleanupService) defaultJunkCandidates() []junkCandidate {
-	localAppData := os.Getenv("LOCALAPPDATA")
+	localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
 	userTemp := os.TempDir()
+	systemRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
 
-	return []junkCandidate{
+	candidates := []junkCandidate{
 		{
 			id:          "user_temp",
 			category:    "Windows User Temp",
@@ -246,52 +274,68 @@ func (c *CleanupService) defaultJunkCandidates() []junkCandidate {
 		{
 			id:          "windows_temp",
 			category:    "Windows System Temp",
-			path:        `C:\Windows\Temp`,
+			path:        filepath.Join(systemRoot, "Temp"),
 			description: "System-wide temporary installer and service files.",
-			safety:      SafetyLevelSafe,
-		},
-		{
-			id:          "crash_dumps",
-			category:    "Application Crash Dumps",
-			path:        filepath.Join(localAppData, "CrashDumps"),
-			description: "Memory dump files left behind after app crashes.",
-			safety:      SafetyLevelSafe,
-		},
-		{
-			id:          "go_build_cache",
-			category:    "Go Build Cache",
-			path:        filepath.Join(localAppData, "go-build"),
-			description: "Compiled Go intermediate cache (rebuilt automatically on demand).",
-			safety:      SafetyLevelSafe,
-		},
-		{
-			id:          "npm_cache",
-			category:    "NPM Package Cache",
-			path:        filepath.Join(localAppData, "npm-cache"),
-			description: "Cached npm tarballs from Node.js installations.",
 			safety:      SafetyLevelSafe,
 		},
 		{
 			id:          "win_update_cache",
 			category:    "Windows Update Download Cache",
-			path:        `C:\Windows\SoftwareDistribution\Download`,
+			path:        filepath.Join(systemRoot, "SoftwareDistribution", "Download"),
 			description: "Downloaded Windows Update installers (clear only when updates are not installing).",
 			safety:      SafetyLevelCaution,
 		},
 	}
+
+	if localAppData != "" {
+		candidates = append(candidates,
+			junkCandidate{
+				id:          "crash_dumps",
+				category:    "Application Crash Dumps",
+				path:        filepath.Join(localAppData, "CrashDumps"),
+				description: "Memory dump files left behind after app crashes.",
+				safety:      SafetyLevelSafe,
+			},
+			junkCandidate{
+				id:          "go_build_cache",
+				category:    "Go Build Cache",
+				path:        filepath.Join(localAppData, "go-build"),
+				description: "Compiled Go intermediate cache (rebuilt automatically on demand).",
+				safety:      SafetyLevelSafe,
+			},
+			junkCandidate{
+				id:          "npm_cache",
+				category:    "NPM Package Cache",
+				path:        filepath.Join(localAppData, "npm-cache"),
+				description: "Cached npm tarballs from Node.js installations.",
+				safety:      SafetyLevelSafe,
+			},
+		)
+	}
+
+	return candidates
 }
 
 // scanStaleTempFiles finds .tmp, .bak, .old, and .dmp files older than 7 days inside extraPath.
-func (c *CleanupService) scanStaleTempFiles(ctx context.Context, extraPath string) []JunkSuggestion {
+func (c *CleanupService) scanStaleTempFiles(ctx context.Context, extraPath string) ([]JunkSuggestion, error) {
 	abs, err := filepath.Abs(extraPath)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("resolve extra_path %q: %w", extraPath, err)
 	}
 	cutoff := time.Now().Add(-7 * 24 * time.Hour)
 	var out []JunkSuggestion
 
-	_ = filepath.WalkDir(abs, func(path string, d fs.DirEntry, walkErr error) error {
-		if ctx.Err() != nil || walkErr != nil || d.IsDir() {
+	walkErr := filepath.WalkDir(abs, func(path string, d fs.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if walkErr != nil {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
@@ -303,7 +347,7 @@ func (c *CleanupService) scanStaleTempFiles(ctx context.Context, extraPath strin
 			return nil
 		}
 		out = append(out, JunkSuggestion{
-			ID:          "stale_" + filepath.Base(path),
+			ID:          "stale_" + strconv.Itoa(len(out)) + "_" + filepath.Base(path),
 			Category:    "Stale Temp/Backup File (>7d)",
 			Path:        path,
 			Description: fmt.Sprintf("Unused %s file last modified %s", ext, info.ModTime().Format("2006-01-02")),
@@ -318,27 +362,33 @@ func (c *CleanupService) scanStaleTempFiles(ctx context.Context, extraPath strin
 		}
 		return nil
 	})
-	return out
+	if walkErr != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return out, nil
 }
 
 // cleanPath deletes a single file or empties a directory's contents while leaving
-// the directory itself intact. Files locked by running processes are skipped gracefully.
-func (c *CleanupService) cleanPath(absPath string) DeleteJunkResult {
+// the directory itself intact. Symlinks/junctions are unlinked safely rather than traversed,
+// and files locked by running processes are skipped gracefully.
+func (c *CleanupService) cleanPath(ctx context.Context, absPath string) DeleteJunkResult {
 	res := DeleteJunkResult{Path: absPath}
-	info, err := os.Stat(absPath)
+	info, err := os.Lstat(absPath)
 	if err != nil {
 		res.Error = err.Error()
 		return res
 	}
 
-	if !info.IsDir() {
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		size := info.Size()
 		if err := os.Remove(absPath); err != nil {
 			res.SkippedFiles = 1
 			res.Error = err.Error()
 		} else {
 			res.DeletedFiles = 1
-			res.FreedBytes = size
+			if info.Mode()&os.ModeSymlink == 0 {
+				res.FreedBytes = size
+			}
 		}
 		res.FreedHuman = FormatBytes(res.FreedBytes)
 		return res
@@ -350,8 +400,25 @@ func (c *CleanupService) cleanPath(absPath string) DeleteJunkResult {
 		return res
 	}
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			res.Error = ctx.Err().Error()
+			break
+		}
 		child := filepath.Join(absPath, entry.Name())
-		childSize, childFiles, _ := measureEntry(child)
+		childInfo, lstatErr := os.Lstat(child)
+		if lstatErr != nil {
+			res.SkippedFiles++
+			continue
+		}
+		if childInfo.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(child); err != nil {
+				res.SkippedFiles++
+			} else {
+				res.DeletedFiles++
+			}
+			continue
+		}
+		childSize, childFiles, _ := measureEntry(ctx, child)
 		if err := os.RemoveAll(child); err != nil {
 			res.SkippedFiles += max64(1, childFiles)
 		} else {
@@ -363,15 +430,18 @@ func (c *CleanupService) cleanPath(absPath string) DeleteJunkResult {
 	return res
 }
 
-func measureEntry(p string) (int64, int64, error) {
-	info, err := os.Stat(p)
+func measureEntry(ctx context.Context, p string) (int64, int64, error) {
+	info, err := os.Lstat(p)
 	if err != nil {
 		return 0, 0, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return 0, 1, nil
 	}
 	if !info.IsDir() {
 		return info.Size(), 1, nil
 	}
-	return measureDirContents(context.Background(), p)
+	return measureDirContents(ctx, p)
 }
 
 func measureDirContents(ctx context.Context, dir string) (int64, int64, error) {
@@ -386,7 +456,7 @@ func measureDirContents(ctx context.Context, dir string) (int64, int64, error) {
 			}
 			return nil
 		}
-		if d.IsDir() {
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if info, err := d.Info(); err == nil {
@@ -398,23 +468,66 @@ func measureDirContents(ctx context.Context, dir string) (int64, int64, error) {
 	return total, files, err
 }
 
+func validateCleanTarget(rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return "", fmt.Errorf("invalid empty or malformed path")
+	}
+	if strings.HasPrefix(trimmed, `\\`) {
+		return "", fmt.Errorf("UNC network paths are not permitted")
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid path %q: %w", rawPath, err)
+	}
+	if isProtectedSystemRoot(absPath) {
+		return "", fmt.Errorf("refused to delete protected system path %q", rawPath)
+	}
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		if isProtectedSystemRoot(resolved) {
+			return "", fmt.Errorf("refused to delete symlink pointing to protected system path %q", rawPath)
+		}
+		return resolved, nil
+	}
+	return absPath, nil
+}
+
 // isProtectedSystemRoot prevents accidental deletion of drive roots or core OS folders.
 func isProtectedSystemRoot(absPath string) bool {
 	cleaned := strings.ToLower(filepath.Clean(absPath))
 	if len(cleaned) <= 3 && strings.HasSuffix(cleaned, `:\`) {
 		return true
 	}
-	protected := []string{
+	if cleaned == "/" || cleaned == `\` {
+		return true
+	}
+
+	systemRoot := strings.ToLower(strings.TrimSpace(os.Getenv("SystemRoot")))
+	if systemRoot == "" {
+		systemRoot = `c:\windows`
+	}
+
+	protectedPrefixes := []string{
+		systemRoot,
 		`c:\windows`,
-		`c:\windows\system32`,
 		`c:\program files`,
 		`c:\program files (x86)`,
-		`c:\users`,
+		`c:\programdata`,
 	}
-	for _, p := range protected {
-		if cleaned == p {
+	for _, p := range protectedPrefixes {
+		if cleaned == p || strings.HasPrefix(cleaned, p+`\`) {
+			// Allow explicitly targeting Windows Temp or SoftwareDistribution\Download
+			if cleaned == filepath.Join(systemRoot, "temp") ||
+				cleaned == `c:\windows\temp` ||
+				cleaned == filepath.Join(systemRoot, "softwaredistribution", "download") ||
+				cleaned == `c:\windows\softwaredistribution\download` {
+				return false
+			}
 			return true
 		}
+	}
+	if cleaned == `c:\users` {
+		return true
 	}
 	return false
 }

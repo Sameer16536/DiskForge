@@ -1,6 +1,7 @@
 package errs
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -27,29 +28,55 @@ type HTTPError struct {
 	Status   int    `json:"status"`
 	Override bool   `json:"override"`
 	// field level errors
-	Errors []FieldError `json:"errors"`
+	Errors []FieldError `json:"errors,omitempty"`
 	// action to be taken
-	Action *Action `json:"action"`
+	Action *Action `json:"action,omitempty"`
+	// underlying cause preserved for errors.Is / errors.As
+	Err error `json:"-"`
 }
 
 func (e *HTTPError) Error() string {
+	if e == nil {
+		return ""
+	}
 	return e.Message
 }
 
-func (e *HTTPError) Is(target error) bool {
-	_, ok := target.(*HTTPError)
+func (e *HTTPError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
-	return ok
+func (e *HTTPError) Is(target error) bool {
+	if e == nil || target == nil {
+		return e == target
+	}
+	t, ok := target.(*HTTPError)
+	if !ok || t == nil {
+		return false
+	}
+	return e.Status == t.Status && e.Code == t.Code
 }
 
 func (e *HTTPError) WithMessage(message string) *HTTPError {
+	if e == nil {
+		return nil
+	}
+	var actionCopy *Action
+	if e.Action != nil {
+		c := *e.Action
+		actionCopy = &c
+	}
 	return &HTTPError{
 		Code:     e.Code,
 		Message:  message,
 		Status:   e.Status,
 		Override: e.Override,
-		Errors:   e.Errors,
-		Action:   e.Action,
+		Errors:   slices.Clone(e.Errors),
+		Action:   actionCopy,
+		Err:      e.Err,
 	}
 }
 

@@ -11,10 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Sameer16536/go-boilerplate/internal/validation"
 	"github.com/rs/zerolog"
 )
 
@@ -56,6 +58,10 @@ type VirusScannerService struct {
 // NewVirusScannerService creates a VirusScannerService that logs all scan verdicts
 // and loads any persisted false-positive SHA-256 allowlist from logs/trusted_hashes.json.
 func NewVirusScannerService(logger *zerolog.Logger) *VirusScannerService {
+	if logger == nil {
+		nop := zerolog.Nop()
+		logger = &nop
+	}
 	svc := &VirusScannerService{
 		logger:        logger,
 		trustFilePath: filepath.Join("logs", "trusted_hashes.json"),
@@ -85,26 +91,43 @@ func (s *VirusScannerService) loadTrustedHashes() {
 // scans/extractions for that exact archive are allowed.
 func (s *VirusScannerService) TrustHash(hash, note string) error {
 	clean := strings.ToLower(strings.TrimSpace(hash))
-	if len(clean) != 64 {
+	decoded, err := hex.DecodeString(clean)
+	if err != nil || len(decoded) != sha256.Size {
 		return fmt.Errorf("invalid SHA-256 hash %q", hash)
 	}
+
 	s.trustMu.Lock()
+	defer s.trustMu.Unlock()
+
 	s.trusted[clean] = TrustedHashEntry{
 		SHA256:  clean,
-		Note:    note,
+		Note:    strings.TrimSpace(note),
 		AddedAt: time.Now().UTC(),
 	}
 	entries := make([]TrustedHashEntry, 0, len(s.trusted))
 	for _, e := range s.trusted {
 		entries = append(entries, e)
 	}
-	s.trustMu.Unlock()
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].SHA256 < entries[j].SHA256
+	})
 
-	if err := os.MkdirAll(filepath.Dir(s.trustFilePath), 0o755); err == nil {
-		if raw, err := json.MarshalIndent(entries, "", "  "); err == nil {
-			_ = os.WriteFile(s.trustFilePath, raw, 0o644)
-		}
+	if err := os.MkdirAll(filepath.Dir(s.trustFilePath), 0o750); err != nil {
+		return fmt.Errorf("create allowlist dir: %w", err)
 	}
+	raw, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal trusted hashes: %w", err)
+	}
+	tmpPath := s.trustFilePath + ".tmp"
+	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+		return fmt.Errorf("write temp allowlist: %w", err)
+	}
+	if err := os.Rename(tmpPath, s.trustFilePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("persist trusted allowlist: %w", err)
+	}
+
 	s.logger.Warn().Str("operation", "trust_hash").Str("sha256", clean).Str("note", note).Msg("added SHA-256 to false-positive allowlist")
 	return nil
 }
@@ -143,7 +166,10 @@ func (s *VirusScannerService) ListDefenderQuarantine(ctx context.Context) (*Quar
 		}, nil
 	}
 
-	cmd := exec.CommandContext(ctx, scannerPath, "-Restore", "-ListAll")
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, scannerPath, "-Restore", "-ListAll")
 	out, err := cmd.CombinedOutput()
 	raw := strings.TrimSpace(string(out))
 	lowerRaw := strings.ToLower(raw)
@@ -157,7 +183,7 @@ func (s *VirusScannerService) ListDefenderQuarantine(ctx context.Context) (*Quar
 		}, nil
 	}
 
-	var items []string
+	items := []string{}
 	if err == nil {
 		for _, line := range strings.Split(raw, "\n") {
 			trimmed := strings.TrimSpace(line)
@@ -165,6 +191,8 @@ func (s *VirusScannerService) ListDefenderQuarantine(ctx context.Context) (*Quar
 				items = append(items, trimmed)
 			}
 		}
+	} else {
+		s.logger.Warn().Err(err).Msg("failed to list Windows Defender quarantine")
 	}
 
 	return &QuarantineReport{
@@ -178,20 +206,26 @@ func (s *VirusScannerService) ListDefenderQuarantine(ctx context.Context) (*Quar
 // RestoreQuarantinedFile attempts to restore a false-positive file from Windows Defender
 // quarantine using MpCmdRun.exe -Restore -Name <threatOrFileName>.
 func (s *VirusScannerService) RestoreQuarantinedFile(ctx context.Context, name string) (string, error) {
-	if strings.TrimSpace(name) == "" {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
 		return "", fmt.Errorf("quarantine item name is required")
+	}
+	if err := validateCLIArg(trimmed, "name", false); err != nil {
+		return "", err
 	}
 	scannerPath, engine, err := DetectScanner("")
 	if err != nil || engine != "defender" {
 		return "", fmt.Errorf("Windows Defender MpCmdRun.exe not available")
 	}
-	cmd := exec.CommandContext(ctx, scannerPath, "-Restore", "-Name", name)
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, scannerPath, "-Restore", "-Name", trimmed)
 	out, err := cmd.CombinedOutput()
 	output := strings.TrimSpace(string(out))
 	if err != nil {
 		return output, fmt.Errorf("restore failed (may require Administrator privileges): %w — %s", err, output)
 	}
-	s.logger.Warn().Str("operation", "defender_restore").Str("name", name).Msg("restored quarantined item from Windows Defender")
+	s.logger.Warn().Str("operation", "defender_restore").Str("name", trimmed).Msg("restored quarantined item from Windows Defender")
 	return output, nil
 }
 
@@ -206,8 +240,18 @@ type ScanRequest struct {
 // Validate checks that TargetPath is provided and non-empty.
 // Implements validation.Validatable for Echo handler binding.
 func (r *ScanRequest) Validate() error {
-	if strings.TrimSpace(r.TargetPath) == "" {
-		return fmt.Errorf("target_path is required")
+	trimmed := strings.TrimSpace(r.TargetPath)
+	if trimmed == "" {
+		return validation.CustomValidationErrors{{
+			Field:   "target_path",
+			Message: "target_path is required",
+		}}
+	}
+	if strings.ContainsRune(trimmed, '\x00') || strings.HasPrefix(trimmed, `\\`) {
+		return validation.CustomValidationErrors{{
+			Field:   "target_path",
+			Message: "target_path must be a valid local path",
+		}}
 	}
 	return nil
 }
@@ -247,31 +291,82 @@ type ScanReport struct {
 	Results          []ScanFileResult `json:"results"`
 }
 
+var allowedScanners = map[string]string{
+	"mpcmdrun.exe":  "defender",
+	"clamscan":      "clamav",
+	"clamscan.exe":  "clamav",
+	"clamdscan":     "clamav",
+	"clamdscan.exe": "clamav",
+}
+
+func validateToolBinary(customPath string, allowed map[string]string) (string, string, error) {
+	trimmed := strings.TrimSpace(customPath)
+	if strings.ContainsRune(trimmed, '\x00') || strings.HasPrefix(trimmed, `\\`) {
+		return "", "", fmt.Errorf("network UNC or malformed paths are not permitted for tool binaries")
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve tool binary %q: %w", customPath, err)
+	}
+	realPath, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", "", fmt.Errorf("configured binary %q not found: %w", customPath, err)
+	}
+	info, err := os.Stat(realPath)
+	if err != nil || info.IsDir() {
+		return "", "", fmt.Errorf("configured binary %q is not a valid executable file", customPath)
+	}
+	kind, ok := allowed[strings.ToLower(filepath.Base(realPath))]
+	if !ok {
+		return "", "", fmt.Errorf("executable %q is not in the allowlist of supported tools", filepath.Base(realPath))
+	}
+	return realPath, kind, nil
+}
+
+func validateCLIArg(val, field string, allowSlashPrefix bool) error {
+	if strings.ContainsRune(val, '\x00') || strings.ContainsAny(val, "\r\n") {
+		return fmt.Errorf("%s contains invalid control characters", field)
+	}
+	trimmed := strings.TrimSpace(val)
+	if strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "@") {
+		return fmt.Errorf("%s must not start with '-' or '@'", field)
+	}
+	if !allowSlashPrefix && strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("%s must not start with '/'", field)
+	}
+	return nil
+}
+
 // DetectScanner locates an available antivirus CLI executable (Windows Defender MpCmdRun.exe
 // or ClamAV clamscan) and returns its path and engine identifier ("defender" or "clamav").
 // Fails if no supported scanner binary is found.
 func DetectScanner(customPath string) (string, string, error) {
 	if strings.TrimSpace(customPath) != "" {
-		if _, err := os.Stat(customPath); err != nil {
-			return "", "", fmt.Errorf("configured scanner %q not found: %w", customPath, err)
-		}
-		engine := "custom"
-		lower := strings.ToLower(filepath.Base(customPath))
-		if strings.Contains(lower, "mpcmdrun") {
-			engine = "defender"
-		} else if strings.Contains(lower, "clam") {
-			engine = "clamav"
-		}
-		return customPath, engine, nil
+		return validateToolBinary(customPath, allowedScanners)
 	}
 
-	defenderCandidates := []string{
-		`C:\Program Files\Windows Defender\MpCmdRun.exe`,
-		`C:\ProgramData\Microsoft\Windows Defender\Platform`,
+	programFiles := `C:\Program Files\Windows Defender\MpCmdRun.exe`
+	if _, err := os.Stat(programFiles); err == nil {
+		return programFiles, "defender", nil
 	}
-	if _, err := os.Stat(defenderCandidates[0]); err == nil {
-		return defenderCandidates[0], "defender", nil
+
+	// Check modern Windows Defender Platform version folders (newest version first)
+	platformRoot := `C:\ProgramData\Microsoft\Windows Defender\Platform`
+	if entries, err := os.ReadDir(platformRoot); err == nil {
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name() > entries[j].Name()
+		})
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			candidate := filepath.Join(platformRoot, entry.Name(), "MpCmdRun.exe")
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate, "defender", nil
+			}
+		}
 	}
+
 	if p, err := exec.LookPath("MpCmdRun.exe"); err == nil {
 		return p, "defender", nil
 	}
@@ -418,17 +513,28 @@ func (s *VirusScannerService) scanWithEngine(ctx context.Context, absFile, scann
 	if includeSHA256 {
 		if sum, err := computeFileSHA256(absFile); err == nil {
 			res.SHA256 = sum
+		} else {
+			s.logger.Warn().Err(err).Str("file", absFile).Msg("failed to compute SHA-256 digest")
 		}
 	}
+
+	if err := validateCLIArg(absFile, "file_path", true); err != nil {
+		res.ExitCode = -1
+		res.ThreatInfo = err.Error()
+		return res
+	}
+
+	scanCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
 
 	var cmd *exec.Cmd
 	switch engine {
 	case "defender":
-		cmd = exec.CommandContext(ctx, scannerPath, "-Scan", "-ScanType", "3", "-File", absFile, "-DisableRemediation")
+		cmd = exec.CommandContext(scanCtx, scannerPath, "-Scan", "-ScanType", "3", "-File", absFile, "-DisableRemediation")
 	case "clamav":
-		cmd = exec.CommandContext(ctx, scannerPath, "--no-summary", absFile)
+		cmd = exec.CommandContext(scanCtx, scannerPath, "--no-summary", "--", absFile)
 	default:
-		cmd = exec.CommandContext(ctx, scannerPath, absFile)
+		cmd = exec.CommandContext(scanCtx, scannerPath, absFile)
 	}
 	res.CommandExecuted = fmt.Sprintf("%s %s", filepath.Base(scannerPath), strings.Join(cmd.Args[1:], " "))
 
@@ -485,7 +591,7 @@ func (s *VirusScannerService) scanWithEngine(ctx context.Context, absFile, scann
 		if exitCode == 0 {
 			res.Status = ScanStatusClean
 		} else {
-			res.Status = ScanStatusInfected
+			res.Status = ScanStatusError
 			res.ThreatInfo = fmt.Sprintf("scanner exited with code %d", exitCode)
 		}
 	}
@@ -538,8 +644,10 @@ func queryDefenderSignatureStatus(ctx context.Context, engine string) (string, s
 	if engine != "defender" {
 		return "", ""
 	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	ps := `Get-MpComputerStatus | Select-Object AntivirusSignatureVersion, AntivirusSignatureLastUpdated | ConvertTo-Json -Compress`
-	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+	cmd := exec.CommandContext(cmdCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", ""
@@ -562,7 +670,9 @@ func inspectRarContents(ctx context.Context, absRar string) (int, []string, []st
 	if err != nil || kind != "unrar" {
 		return 0, nil, nil
 	}
-	cmd := exec.CommandContext(ctx, extractorPath, "lb", "-p-", absRar)
+	cmdCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, extractorPath, "lb", "-p-", "--", absRar)
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, nil, nil

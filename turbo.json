@@ -4,22 +4,25 @@
     "tasks": {
       "build": {
         "dependsOn": ["^build"],
-        "inputs": ["$TURBO_DEFAULT$", ".env*"]
+        "inputs": ["$TURBO_DEFAULT$", ".env*"],
+        "outputs": ["dist/**"]
       },
       "lint": {
         "dependsOn": ["^lint"]
       },
       "lint:fix": {
-        "dependsOn": ["^lint:fix"]
+        "dependsOn": ["^lint:fix"],
+        "cache": false
       },
       "format": {
         "dependsOn": ["^format"]
       },
       "format:fix": {
-        "dependsOn": ["^format:fix"]
+        "dependsOn": ["^format:fix"],
+        "cache": false
       },
       "typecheck": {
-        "dependsOn": ["^typecheck"]
+        "dependsOn": ["^build", "^typecheck"]
       },
       "clean": {
         "cache": false

@@ -1,14 +1,16 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/Sameer16536/go-boilerplate/internal/errs"
 	"github.com/Sameer16536/go-boilerplate/internal/server"
 	"github.com/Sameer16536/go-boilerplate/internal/sqlerr"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
-	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
 )
 
@@ -24,8 +26,42 @@ func NewGlobalMiddlewares(s *server.Server) *GlobalMiddlewares {
 
 func (global *GlobalMiddlewares) CORS() echo.MiddlewareFunc {
 	return middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins: global.server.Config.Server.CORSAllowedOrigins,
+		AllowOrigins:  global.server.Config.Server.CORSAllowedOrigins,
+		AllowMethods:  []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
+		AllowHeaders:  []string{echo.HeaderOrigin, echo.HeaderContentType, echo.HeaderAccept, echo.HeaderAuthorization, RequestIDHeader},
+		ExposeHeaders: []string{RequestIDHeader},
+		MaxAge:        3600,
 	})
+}
+
+// LocalOriginGuard protects local-PC endpoints against cross-site form submissions and
+// drive-by browser requests (CSRF) from untrusted origins. Non-browser clients (CLI, curl)
+// omit Origin and Sec-Fetch-Site and are unaffected.
+func (global *GlobalMiddlewares) LocalOriginGuard() echo.MiddlewareFunc {
+	allowed := global.server.Config.Server.CORSAllowedOrigins
+	localOrigin := "http://localhost:" + global.server.Config.Server.Port
+	loopbackOrigin := "http://127.0.0.1:" + global.server.Config.Server.Port
+
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			method := c.Request().Method
+			if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
+				return next(c)
+			}
+
+			if secFetchSite := strings.ToLower(c.Request().Header.Get("Sec-Fetch-Site")); secFetchSite == "cross-site" {
+				return errs.NewForbiddenError("Cross-site requests to local DiskForge API are blocked", false)
+			}
+
+			if origin := c.Request().Header.Get(echo.HeaderOrigin); origin != "" {
+				if origin != localOrigin && origin != loopbackOrigin && !slices.Contains(allowed, origin) {
+					return errs.NewForbiddenError("Untrusted request origin blocked", false)
+				}
+			}
+
+			return next(c)
+		}
+	}
 }
 
 func (global *GlobalMiddlewares) RequestLogger() echo.MiddlewareFunc {
@@ -52,8 +88,11 @@ func (global *GlobalMiddlewares) RequestLogger() echo.MiddlewareFunc {
 				}
 			}
 
-			// Get enhanced logger from context
+			// Get enhanced logger from context (falling back to server logger)
 			logger := GetLogger(c)
+			if logger.GetLevel() == zerolog.Disabled && global.server != nil && global.server.Logger != nil {
+				logger = global.server.Logger
+			}
 
 			var e *zerolog.Event
 
@@ -76,11 +115,16 @@ func (global *GlobalMiddlewares) RequestLogger() echo.MiddlewareFunc {
 				e = e.Str("user_id", userID)
 			}
 
+			uriPath := v.URIPath
+			if uriPath == "" {
+				uriPath = v.URI
+			}
+
 			e.
 				Dur("latency", v.Latency).
 				Int("status", statusCode).
 				Str("method", v.Method).
-				Str("uri", v.URI).
+				Str("uri", uriPath).
 				Str("host", v.Host).
 				Str("ip", c.RealIP()).
 				Str("user_agent", c.Request().UserAgent()).
@@ -96,7 +140,12 @@ func (global *GlobalMiddlewares) Recover() echo.MiddlewareFunc {
 }
 
 func (global *GlobalMiddlewares) Secure() echo.MiddlewareFunc {
-	return middleware.Secure()
+	return middleware.SecureWithConfig(middleware.SecureConfig{
+		XSSProtection:      "1; mode=block",
+		ContentTypeNosniff: "nosniff",
+		XFrameOptions:      "DENY",
+		ReferrerPolicy:     "strict-origin-when-cross-origin",
+	})
 }
 
 func (global *GlobalMiddlewares) GlobalErrorHandler(err error, c echo.Context) {
@@ -151,11 +200,18 @@ func (global *GlobalMiddlewares) GlobalErrorHandler(err error, c echo.Context) {
 		message = http.StatusText(http.StatusInternalServerError)
 	}
 
-	// Log the original error to help with debugging
-	// Use enhanced logger from context which already includes request_id, method, path, ip, user context, and trace context
-	logger := *GetLogger(c)
+	logger := GetLogger(c)
+	if logger.GetLevel() == zerolog.Disabled && global.server != nil && global.server.Logger != nil {
+		logger = global.server.Logger
+	}
 
-	logger.Error().Stack().
+	var evt *zerolog.Event
+	if status >= http.StatusInternalServerError {
+		evt = logger.Error().Stack()
+	} else {
+		evt = logger.Warn()
+	}
+	evt.
 		Err(originalErr).
 		Int("status", status).
 		Str("error_code", code).

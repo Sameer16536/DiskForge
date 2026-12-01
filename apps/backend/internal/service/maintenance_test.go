@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Sameer16536/go-boilerplate/internal/config"
@@ -15,10 +16,13 @@ import (
 )
 
 func TestFormatBytes(t *testing.T) {
+	assert.Equal(t, "0 B", FormatBytes(0))
+	assert.Equal(t, "0 B", FormatBytes(-10))
 	assert.Equal(t, "512 B", FormatBytes(512))
 	assert.Equal(t, "1.00 KB", FormatBytes(1024))
 	assert.Equal(t, "1.50 MB", FormatBytes(1572864))
 	assert.Equal(t, "2.00 GB", FormatBytes(2*1024*1024*1024))
+	assert.Equal(t, "1.00 EB", FormatBytes(1<<60))
 }
 
 func TestStorageServiceAnalyze(t *testing.T) {
@@ -48,13 +52,19 @@ func TestStorageServiceAnalyze(t *testing.T) {
 	assert.Equal(t, filepath.Join(subA, "big.rar"), report.TopFiles[0].Path)
 	require.Len(t, report.ByExtension, 2)
 	assert.Equal(t, ".rar", report.ByExtension[0].Extension)
+
+	// Guard against topN <= 0 panic in walkDirectory
+	walkZero, err := svc.walkDirectory(context.Background(), tmp, 0)
+	require.NoError(t, err)
+	assert.Empty(t, walkZero.topFiles)
 }
 
-func TestDiscoverRarGroups(t *testing.T) {
+func TestDiscoverRarGroupsNumericOrdering(t *testing.T) {
 	tmp := t.TempDir()
 	files := []string{
 		"single.rar",
-		"dataset.part2.rar",
+		"dataset.part10.rar",
+		"dataset.part02.rar",
 		"dataset.part1.rar",
 		"ignore.txt",
 	}
@@ -66,15 +76,48 @@ func TestDiscoverRarGroups(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, groups, 2)
 
-	// dataset.part1.rar comes before single.rar alphabetically
 	assert.Equal(t, "dataset", groups[0].GroupName)
 	assert.True(t, groups[0].IsMultiPart)
 	assert.Equal(t, filepath.Join(tmp, "dataset.part1.rar"), groups[0].EntryArchive)
-	assert.Len(t, groups[0].AllVolumes, 2)
+	require.Len(t, groups[0].AllVolumes, 3)
+	assert.Equal(t, filepath.Join(tmp, "dataset.part02.rar"), groups[0].AllVolumes[1])
+	assert.Equal(t, filepath.Join(tmp, "dataset.part10.rar"), groups[0].AllVolumes[2])
+	assert.Empty(t, groups[0].Warning)
 
 	assert.Equal(t, "single.rar", groups[1].GroupName)
 	assert.False(t, groups[1].IsMultiPart)
 	assert.Len(t, groups[1].AllVolumes, 1)
+}
+
+func TestDiscoverRarGroupsFromMultiplePaths(t *testing.T) {
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "dirA")
+	dirB := filepath.Join(tmp, "dirB")
+	require.NoError(t, os.MkdirAll(dirA, 0o755))
+	require.NoError(t, os.MkdirAll(dirB, 0o755))
+
+	f1 := filepath.Join(dirA, "archive.part2.rar")
+	f2 := filepath.Join(dirB, "archive.part1.rar")
+	require.NoError(t, os.WriteFile(f1, []byte("a"), 0o644))
+	require.NoError(t, os.WriteFile(f2, []byte("b"), 0o644))
+
+	// Same filename in different folders must stay separate groups
+	groups, err := discoverRarGroupsFromPaths([]string{f1, f2})
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	assert.Contains(t, groups[0].Warning, "missing part 1")
+}
+
+func TestExtractRequestValidateDistinctOutput(t *testing.T) {
+	tmp := t.TempDir()
+	req := ExtractRequest{
+		SourceDir:       tmp,
+		OutputDir:       strings.ToUpper(tmp),
+		CombineFilePath: filepath.Join(tmp, "combined.bin"),
+	}
+	err := req.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "distinct")
 }
 
 func TestCombineExtractedFiles(t *testing.T) {
@@ -87,7 +130,7 @@ func TestCombineExtractedFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(p1, []byte("HELLO-"), 0o644))
 	require.NoError(t, os.WriteFile(p2, []byte("WORLD"), 0o644))
 
-	combinedPath := filepath.Join(tmp, "combined.bin")
+	combinedPath := filepath.Join(outDir, "Combined.bin")
 	nop := zerolog.Nop()
 	pipeline := NewRarPipelineService(&nop, nil)
 
@@ -99,11 +142,54 @@ func TestCombineExtractedFiles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "HELLO-WORLD", string(got))
 
-	// Intermediate pieces should be deleted to save disk space
+	// Intermediate pieces should be deleted to save disk space, while combinedPath survives
 	_, err1 := os.Stat(p1)
 	_, err2 := os.Stat(p2)
 	assert.True(t, os.IsNotExist(err1))
 	assert.True(t, os.IsNotExist(err2))
+}
+
+func TestCleanupProtectedPathsAndValidation(t *testing.T) {
+	assert.True(t, isProtectedSystemRoot(`C:\`))
+	assert.True(t, isProtectedSystemRoot(`C:\Windows\System32\drivers`))
+	assert.True(t, isProtectedSystemRoot(`C:\Program Files\Git`))
+	assert.True(t, isProtectedSystemRoot(`C:\Users`))
+	assert.False(t, isProtectedSystemRoot(`C:\Windows\Temp`))
+
+	_, err := validateCleanTarget(`\\evil\share\folder`)
+	require.Error(t, err)
+}
+
+func TestTrustHashValidationAndConcurrency(t *testing.T) {
+	tmp := t.TempDir()
+	nop := zerolog.Nop()
+	svc := &VirusScannerService{
+		logger:        &nop,
+		trustFilePath: filepath.Join(tmp, "trusted.json"),
+		trusted:       make(map[string]TrustedHashEntry),
+	}
+
+	require.Error(t, svc.TrustHash("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "not hex"))
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			h := strings.Repeat(string(rune('a'+idx)), 64)
+			assert.NoError(t, svc.TrustHash(h, "concurrent"))
+		}(i)
+	}
+	wg.Wait()
+	assert.Len(t, svc.ListTrustedHashes(), 6)
+}
+
+func TestAnalyzeScriptBytesUTF8AndEncRegex(t *testing.T) {
+	// Ensure "utf-8-encoding" does not trigger "-enc" false positive, and UTF-8 slicing is valid
+	script := "# utf-8-encoding\n" + strings.Repeat("é", 2500)
+	rep := analyzeScriptBytes("a.rar", "test.ps1", "abc", []byte(script))
+	assert.Equal(t, "low", rep.RiskLevel)
+	assert.Empty(t, rep.Capabilities)
 }
 
 func TestMaintenanceLogFile(t *testing.T) {
@@ -122,4 +208,5 @@ func TestMaintenanceLogFile(t *testing.T) {
 	data, err := os.ReadFile(logPath)
 	require.NoError(t, err)
 	assert.True(t, strings.Contains(string(data), "maintenance log entry"))
+	assert.False(t, strings.Contains(string(data), "\x1b["), "log file must contain pure JSON lines, not ANSI escape codes")
 }

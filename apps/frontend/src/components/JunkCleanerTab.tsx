@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   deleteJunk,
+  extractApiError,
+  isAbortError,
   scanJunk,
   type DeleteJunkReport,
   type JunkScanReport,
@@ -22,14 +24,25 @@ export function JunkCleanerTab() {
   const [scanning, setScanning] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [report, setReport] = useState<JunkScanReport | null>(null);
-  const [selectedPaths, setSelectedPaths] = useState<Record<string, boolean>>({});
+  const [selectedPaths, setSelectedPaths] = useState<Record<string, boolean>>(
+    {},
+  );
   const [lastDelete, setLastDelete] = useState<DeleteJunkReport | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => abortRef.current?.abort();
+  }, []);
 
   async function handleScan(e?: React.FormEvent) {
     if (e) e.preventDefault();
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setScanning(true);
     try {
-      const res = await scanJunk(extraPath.trim() || undefined);
+      const res = await scanJunk(extraPath.trim() || undefined, controller.signal);
       setReport(res);
       const initial: Record<string, boolean> = {};
       for (const s of res.suggestions) {
@@ -38,23 +51,37 @@ export function JunkCleanerTab() {
         }
       }
       setSelectedPaths(initial);
-      toast.success(`Found ${res.total_human} of cleanable junk (${res.safe_human} safe)`);
+      toast.success(
+        `Found ${res.total_human} of cleanable junk (${res.safe_human} safe)`,
+      );
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Junk scan failed");
+      if (isAbortError(err)) return;
+      toast.error(extractApiError(err, "Junk scan failed"));
     } finally {
-      setScanning(false);
+      if (abortRef.current === controller) {
+        setScanning(false);
+      }
     }
   }
 
   async function handleAutoCleanSafe() {
+    if (!report || report.safe_bytes === 0) return;
+    const confirmed = window.confirm(
+      `Permanently clean all SAFE temporary/cache folders (${report.safe_human})? Locked or in-use files will be skipped automatically.`,
+    );
+    if (!confirmed) return;
+
     setCleaning(true);
     try {
       const res = await deleteJunk({ auto_safe_only: true });
       setLastDelete(res);
-      toast.success(`Auto-cleaned ${res.total_freed_human} (${res.deleted_files} files)`);
+      toast.success(
+        `Auto-cleaned ${res.total_freed_human} (${res.deleted_files} files)`,
+      );
       await handleScan();
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Auto-clean failed");
+      if (isAbortError(err)) return;
+      toast.error(extractApiError(err, "Auto-clean failed"));
     } finally {
       setCleaning(false);
     }
@@ -69,14 +96,27 @@ export function JunkCleanerTab() {
       return;
     }
 
+    const hasCaution = report?.suggestions.some(
+      (s) => paths.includes(s.path) && s.safety_level === "caution",
+    );
+    const confirmed = window.confirm(
+      `Permanently delete contents of ${paths.length} selected item(s)?${
+        hasCaution ? " Warning: selection includes CAUTION items." : ""
+      }`,
+    );
+    if (!confirmed) return;
+
     setCleaning(true);
     try {
       const res = await deleteJunk({ paths, auto_safe_only: false });
       setLastDelete(res);
-      toast.success(`Deleted ${res.total_freed_human} (${res.deleted_files} files)`);
+      toast.success(
+        `Deleted ${res.total_freed_human} (${res.deleted_files} files)`,
+      );
       await handleScan();
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Manual delete failed");
+      if (isAbortError(err)) return;
+      toast.error(extractApiError(err, "Manual delete failed"));
     } finally {
       setCleaning(false);
     }
@@ -90,19 +130,23 @@ export function JunkCleanerTab() {
     <div className="space-y-6">
       <form
         onSubmit={handleScan}
-        className="rounded-xl border border-slate-800 bg-slate-900/70 p-5"
+        className="rounded-lg border border-[#252B37] bg-[#151922] p-5"
       >
         <div className="grid grid-cols-1 gap-4 md:grid-cols-12 md:items-end">
           <div className="md:col-span-8">
-            <label className="mb-1.5 block text-xs font-medium text-slate-400">
-              Optional Extra Folder to Scan for Stale .tmp / .bak / .old / .dmp Files (&gt;7 days)
+            <label
+              htmlFor="junk-extra-path"
+              className="mb-1.5 block text-xs font-medium text-slate-300"
+            >
+              Optional extra folder to scan for stale .tmp / .bak / .old / .dmp files (&gt;7 days)
             </label>
             <input
+              id="junk-extra-path"
               type="text"
               value={extraPath}
               onChange={(e) => setExtraPath(e.target.value)}
-              placeholder="e.g. C:\Users\SAMEER\Downloads (optional)"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
+              placeholder="e.g. C:\Users\You\Downloads (optional)"
+              className="w-full rounded-md border border-[#252B37] bg-[#0B0D12] px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none"
             />
           </div>
 
@@ -110,7 +154,7 @@ export function JunkCleanerTab() {
             <button
               type="submit"
               disabled={scanning || cleaning}
-              className="flex w-full items-center justify-center gap-2 rounded-lg bg-cyan-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-50"
+              className="flex w-full items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
             >
               {scanning ? (
                 <>
@@ -120,7 +164,7 @@ export function JunkCleanerTab() {
               ) : (
                 <>
                   <Sparkles className="h-4 w-4" />
-                  Scan for Junk & Temp Files
+                  Scan for Junk &amp; Temp Files
                 </>
               )}
             </button>
@@ -128,17 +172,33 @@ export function JunkCleanerTab() {
         </div>
       </form>
 
+      {!report && !scanning && (
+        <div className="rounded-lg border border-dashed border-[#252B37] bg-[#151922]/50 px-6 py-12 text-center">
+          <Sparkles className="mx-auto h-8 w-8 text-slate-500" />
+          <div className="mt-3 text-sm font-medium text-slate-200">
+            Ready to scan Windows temporary &amp; cache folders
+          </div>
+          <p className="mt-1 text-xs text-slate-400">
+            Click &ldquo;Scan for Junk &amp; Temp Files&rdquo; to preview reclaimable space before deleting anything.
+          </p>
+        </div>
+      )}
+
       {report && (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-[#252B37] bg-[#151922] p-5">
             <div className="flex flex-wrap gap-6">
               <div>
                 <div className="text-xs text-slate-400">Total Reclaimable</div>
-                <div className="text-2xl font-bold text-amber-300">{report.total_human}</div>
+                <div className="text-2xl font-semibold tabular-nums text-amber-300">
+                  {report.total_human}
+                </div>
               </div>
               <div>
                 <div className="text-xs text-slate-400">Safe Auto-Cleanable</div>
-                <div className="text-2xl font-bold text-emerald-400">{report.safe_human}</div>
+                <div className="text-2xl font-semibold tabular-nums text-emerald-400">
+                  {report.safe_human}
+                </div>
               </div>
             </div>
 
@@ -147,7 +207,7 @@ export function JunkCleanerTab() {
                 type="button"
                 onClick={() => void handleManualDelete()}
                 disabled={cleaning || scanning}
-                className="flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/15 px-4 py-2 text-sm font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                className="flex items-center gap-2 rounded-md border border-red-500/40 bg-red-500/15 px-4 py-2 text-sm font-medium text-red-200 transition hover:bg-red-500/25 disabled:opacity-50"
               >
                 <CheckSquare className="h-4 w-4" />
                 Delete Selected
@@ -157,7 +217,7 @@ export function JunkCleanerTab() {
                 type="button"
                 onClick={() => void handleAutoCleanSafe()}
                 disabled={cleaning || scanning || report.safe_bytes === 0}
-                className="flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                className="flex items-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
               >
                 {cleaning ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -169,25 +229,25 @@ export function JunkCleanerTab() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+          <div className="rounded-lg border border-[#252B37] bg-[#151922] p-5">
             <div className="space-y-2.5">
               {report.suggestions.map((item) => {
                 const checked = !!selectedPaths[item.path];
                 return (
                   <label
                     key={item.path}
-                    className="flex cursor-pointer items-start justify-between gap-4 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 transition hover:border-slate-700"
+                    className="flex cursor-pointer items-start justify-between gap-4 rounded-md border border-[#252B37] bg-[#0B0D12] p-3.5 transition hover:border-slate-600"
                   >
                     <div className="flex items-start gap-3">
                       <input
                         type="checkbox"
                         checked={checked}
                         onChange={() => togglePath(item.path)}
-                        className="mt-1 h-4 w-4 rounded border-slate-700 bg-slate-950 text-cyan-500"
+                        className="mt-1 h-4 w-4 rounded border-[#252B37] bg-[#151922] text-blue-500"
                       />
                       <div>
                         <div className="flex items-center gap-2">
-                          <span className="text-sm font-semibold text-slate-100">
+                          <span className="text-sm font-medium text-slate-100">
                             {item.category}
                           </span>
                           <span
@@ -204,11 +264,12 @@ export function JunkCleanerTab() {
                           {item.path}
                         </div>
                         <div className="mt-1 text-xs text-slate-500">
-                          {item.description} · {item.file_count.toLocaleString()} file(s)
+                          {item.description} · {item.file_count.toLocaleString()}{" "}
+                          file(s)
                         </div>
                       </div>
                     </div>
-                    <div className="shrink-0 text-sm font-bold text-cyan-300">
+                    <div className="shrink-0 text-sm font-semibold tabular-nums text-blue-300">
                       {item.size_human}
                     </div>
                   </label>
@@ -225,10 +286,11 @@ export function JunkCleanerTab() {
       )}
 
       {lastDelete && (
-        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs text-emerald-200">
-          Last cleanup freed <strong>{lastDelete.total_freed_human}</strong> across{" "}
-          {lastDelete.deleted_files.toLocaleString()} deleted file(s) (
-          {lastDelete.skipped_files.toLocaleString()} in-use/locked file(s) safely skipped).
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs text-emerald-200">
+          Last cleanup freed <strong>{lastDelete.total_freed_human}</strong>{" "}
+          across {lastDelete.deleted_files.toLocaleString()} deleted file(s) (
+          {lastDelete.skipped_files.toLocaleString()} in-use/locked file(s)
+          safely skipped).
         </div>
       )}
     </div>

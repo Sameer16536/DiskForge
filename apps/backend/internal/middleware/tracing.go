@@ -1,11 +1,14 @@
 package middleware
 
 import (
+	"errors"
+
 	"github.com/labstack/echo/v4"
 	"github.com/newrelic/go-agent/v3/integrations/nrecho-v4"
 	"github.com/newrelic/go-agent/v3/integrations/nrpkgerrors"
 	"github.com/newrelic/go-agent/v3/newrelic"
 
+	"github.com/Sameer16536/go-boilerplate/internal/errs"
 	"github.com/Sameer16536/go-boilerplate/internal/server"
 )
 
@@ -60,13 +63,20 @@ func (tm *TracingMiddleware) EnhanceTracing() echo.MiddlewareFunc {
 
 			// Execute next handler
 			err := next(c)
-			// Record error if any with enhanced stack traces
+			statusCode := c.Response().Status
 			if err != nil {
 				txn.NoticeError(nrpkgerrors.Wrap(err))
+				var httpErr *errs.HTTPError
+				var echoErr *echo.HTTPError
+				if errors.As(err, &httpErr) {
+					statusCode = httpErr.Status
+				} else if errors.As(err, &echoErr) {
+					statusCode = echoErr.Code
+				}
 			}
 
 			// Add response status
-			txn.AddAttribute("http.status_code", c.Response().Status)
+			txn.AddAttribute("http.status_code", statusCode)
 
 			return err
 		}

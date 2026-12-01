@@ -16,6 +16,10 @@ const (
 	LoggerKey   = "logger"
 )
 
+type ctxKey int
+
+const loggerContextKey ctxKey = iota
+
 type ContextEnhancer struct {
 	server *server.Server
 }
@@ -55,13 +59,26 @@ func (ce *ContextEnhancer) EnhanceContext() echo.MiddlewareFunc {
 			// Store the enhanced logger in context
 			c.Set(LoggerKey, &contextLogger)
 
-			// Create a new context with the logger
-			ctx := context.WithValue(c.Request().Context(), LoggerKey, &contextLogger)
+			// Create a new context with the logger using a typed key
+			ctx := context.WithValue(c.Request().Context(), loggerContextKey, &contextLogger)
 			c.SetRequest(c.Request().WithContext(ctx))
 
 			return next(c)
 		}
 	}
+}
+
+func LoggerFromContext(ctx context.Context, fallback *zerolog.Logger) *zerolog.Logger {
+	if ctx != nil {
+		if l, ok := ctx.Value(loggerContextKey).(*zerolog.Logger); ok && l != nil {
+			return l
+		}
+	}
+	if fallback != nil {
+		return fallback
+	}
+	nop := zerolog.Nop()
+	return &nop
 }
 
 func (ce *ContextEnhancer) extractUserID(c echo.Context) string {

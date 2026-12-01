@@ -1,14 +1,16 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/go-playground/validator/v10"
-	_ "github.com/joho/godotenv/autoload"
+	"github.com/joho/godotenv"
 	"github.com/knadh/koanf/providers/env"
 	"github.com/knadh/koanf/v2"
-	"github.com/rs/zerolog"
 )
 
 type Config struct {
@@ -18,36 +20,38 @@ type Config struct {
 	Auth          AuthConfig           `koanf:"auth" validate:"required"`
 	Redis         RedisConfig          `koanf:"redis" validate:"required"`
 	Integration   IntegrationConfig    `koanf:"integration" validate:"required"`
-	Observability *ObservabilityConfig `koanf:"observability"`
+	Observability *ObservabilityConfig `koanf:"observability" validate:"required"`
 }
 
 // Primary holds top-level runtime mode settings.
 // Standalone=true allows running local storage/RAR/virus-scan workflows without Postgres or Redis.
 type Primary struct {
-	Env        string `koanf:"env" validate:"required"`
+	Env        string `koanf:"env" validate:"required,oneof=local development staging production"`
 	Standalone bool   `koanf:"standalone"`
 }
 
 type ServerConfig struct {
+	Host               string   `koanf:"host" validate:"required"`
 	Port               string   `koanf:"port" validate:"required"`
-	ReadTimeout        int      `koanf:"read_timeout" validate:"required"`
-	WriteTimeout       int      `koanf:"write_timeout" validate:"required"`
-	IdleTimeout        int      `koanf:"idle_timeout" validate:"required"`
-	CORSAllowedOrigins []string `koanf:"cors_allowed_origins" validate:"required"`
+	ReadTimeout        int      `koanf:"read_timeout" validate:"gt=0"`
+	WriteTimeout       int      `koanf:"write_timeout" validate:"gt=0"`
+	IdleTimeout        int      `koanf:"idle_timeout" validate:"gt=0"`
+	CORSAllowedOrigins []string `koanf:"cors_allowed_origins" validate:"required,min=1"`
 }
 
 type DatabaseConfig struct {
 	Host            string `koanf:"host" validate:"required"`
-	Port            int    `koanf:"port" validate:"required"`
+	Port            int    `koanf:"port" validate:"gt=0,lte=65535"`
 	User            string `koanf:"user" validate:"required"`
 	Password        string `koanf:"password"`
 	Name            string `koanf:"name" validate:"required"`
-	SSLMode         string `koanf:"ssl_mode" validate:"required"`
-	MaxOpenConns    int    `koanf:"max_open_conns" validate:"required"`
-	MaxIdleConns    int    `koanf:"max_idle_conns" validate:"required"`
-	ConnMaxLifetime int    `koanf:"conn_max_lifetime" validate:"required"`
-	ConnMaxIdleTime int    `koanf:"conn_max_idle_time" validate:"required"`
+	SSLMode         string `koanf:"ssl_mode" validate:"required,oneof=disable allow prefer require verify-ca verify-full"`
+	MaxOpenConns    int    `koanf:"max_open_conns" validate:"gt=0"`
+	MaxIdleConns    int    `koanf:"max_idle_conns" validate:"gte=0"`
+	ConnMaxLifetime int    `koanf:"conn_max_lifetime" validate:"gt=0"`
+	ConnMaxIdleTime int    `koanf:"conn_max_idle_time" validate:"gt=0"`
 }
+
 type RedisConfig struct {
 	Address string `koanf:"address" validate:"required"`
 }
@@ -61,7 +65,7 @@ type AuthConfig struct {
 }
 
 // defaultConfig returns a Config pre-populated with local-friendly defaults so
-// CLI tools and standalone HTTP mode can start without requiring a full .env file.
+// CLI tools and standalone desktop HTTP mode start cleanly on 127.0.0.1 without a .env file.
 func defaultConfig() *Config {
 	return &Config{
 		Primary: Primary{
@@ -69,11 +73,12 @@ func defaultConfig() *Config {
 			Standalone: true,
 		},
 		Server: ServerConfig{
+			Host:               "127.0.0.1",
 			Port:               "8080",
 			ReadTimeout:        600,
 			WriteTimeout:       600,
 			IdleTimeout:        120,
-			CORSAllowedOrigins: []string{"http://localhost:3000"},
+			CORSAllowedOrigins: []string{"http://localhost:3000", "http://127.0.0.1:3000"},
 		},
 		Database: DatabaseConfig{
 			Host:            "localhost",
@@ -100,49 +105,78 @@ func defaultConfig() *Config {
 	}
 }
 
+// mapEnvKey maps BOILERPLATE_* environment variables into koanf dot paths while
+// preserving snake_case field names (e.g. BOILERPLATE_SERVER_READ_TIMEOUT -> server.read_timeout).
+func mapEnvKey(s string) string {
+	key := strings.ToLower(strings.TrimPrefix(s, "BOILERPLATE_"))
+	for _, prefix := range []string{
+		"observability_health_checks_",
+		"observability_new_relic_",
+		"observability_logging_",
+		"observability_",
+		"integration_",
+		"database_",
+		"primary_",
+		"server_",
+		"redis_",
+		"auth_",
+	} {
+		if strings.HasPrefix(key, prefix) {
+			dotPrefix := strings.ReplaceAll(strings.TrimSuffix(prefix, "_"), "_", ".") + "."
+			return dotPrefix + strings.TrimPrefix(key, prefix)
+		}
+	}
+	return key
+}
+
 // LoadConfig loads configuration from BOILERPLATE_* environment variables (and .env if present),
 // overlays them onto local-friendly defaults, validates all required fields, and returns the Config.
 func LoadConfig() (*Config, error) {
-	logger := zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr}).With().Timestamp().Logger()
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("load .env file: %w", err)
+	}
 
 	k := koanf.New(".")
-
-	err := k.Load(env.Provider("BOILERPLATE_", ".", func(s string) string {
-		return strings.ToLower(strings.TrimPrefix(s, "BOILERPLATE_"))
-	}), nil)
-	if err != nil {
-		logger.Fatal().Err(err).Msg("could not load initial env variables")
+	if err := k.Load(env.Provider("BOILERPLATE_", ".", mapEnvKey), nil); err != nil {
+		return nil, fmt.Errorf("load environment config: %w", err)
 	}
 
 	mainConfig := defaultConfig()
-
-	err = k.Unmarshal("", mainConfig)
-	if err != nil {
-		logger.Fatal().Err(err).Msg("could not unmarshal main config")
+	if err := k.Unmarshal("", mainConfig); err != nil {
+		return nil, fmt.Errorf("unmarshal config: %w", err)
 	}
 
-	validate := validator.New()
-
-	err = validate.Struct(mainConfig)
-	if err != nil {
-		logger.Fatal().Err(err).Msg("config validation failed")
-	}
-
-	// Set default observability config if not provided
 	if mainConfig.Observability == nil {
 		mainConfig.Observability = DefaultObservabilityConfig()
 	}
 	if mainConfig.Observability.Logging.FilePath == "" {
 		mainConfig.Observability.Logging.FilePath = "logs/maintenance.log"
 	}
-
-	// Override service name and environment from primary config
-	mainConfig.Observability.ServiceName = "diskforge"
+	if mainConfig.Observability.ServiceName == "" {
+		mainConfig.Observability.ServiceName = "diskforge"
+	}
 	mainConfig.Observability.Environment = mainConfig.Primary.Env
 
-	// Validate observability config
+	validate := validator.New()
+	if err := validate.Struct(mainConfig); err != nil {
+		return nil, fmt.Errorf("config validation failed: %w", err)
+	}
+
+	portNum, err := strconv.Atoi(mainConfig.Server.Port)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return nil, fmt.Errorf("invalid server port %q: must be between 1 and 65535", mainConfig.Server.Port)
+	}
+	if mainConfig.Database.MaxIdleConns > mainConfig.Database.MaxOpenConns {
+		return nil, fmt.Errorf("database max_idle_conns (%d) cannot exceed max_open_conns (%d)", mainConfig.Database.MaxIdleConns, mainConfig.Database.MaxOpenConns)
+	}
+	if mainConfig.Primary.Env == "production" && !mainConfig.Primary.Standalone {
+		if mainConfig.Auth.SecretKey == "local-dev-secret" || mainConfig.Integration.ResendAPIKey == "local-dev-key" {
+			return nil, fmt.Errorf("production non-standalone mode requires non-default auth.secret_key and integration.resend_api_key")
+		}
+	}
+
 	if err := mainConfig.Observability.Validate(); err != nil {
-		logger.Fatal().Err(err).Msg("invalid observability config")
+		return nil, fmt.Errorf("invalid observability config: %w", err)
 	}
 
 	return mainConfig, nil

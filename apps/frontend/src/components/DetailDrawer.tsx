@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { formatBytes } from "@/api/maintenance";
 import {
   Archive,
@@ -9,7 +10,6 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { useState } from "react";
 import { toast } from "sonner";
 
 export interface InspectedItem {
@@ -27,7 +27,15 @@ interface DetailDrawerProps {
   onClose: () => void;
   onAnalyzeFolder: (path: string) => void;
   onExtractFolder: (path: string) => void;
-  onScanPath: (path: string) => void;
+  onScanPath: (path: string, kind: "file" | "folder") => void;
+}
+
+function getParentDir(filePath: string): string {
+  const normalized = filePath.replace(/\//g, "\\").replace(/\\+$/, "");
+  const idx = normalized.lastIndexOf("\\");
+  if (idx === -1) return normalized;
+  const parent = normalized.slice(0, idx);
+  return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
 }
 
 /**
@@ -43,6 +51,25 @@ export function DetailDrawer({
   onScanPath,
 }: DetailDrawerProps) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setCopied(false);
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, [item]);
+
+  useEffect(() => {
+    if (!item) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [item, onClose]);
 
   if (!item) return null;
 
@@ -52,24 +79,24 @@ export function DetailDrawer({
       await navigator.clipboard.writeText(item.path);
       setCopied(true);
       toast.success("Full path copied");
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
     } catch {
       toast.error("Could not copy path");
     }
   }
 
   const targetDirForExtract =
-    item.kind === "folder"
-      ? item.path
-      : item.path.replace(/\\[^\\]+$/, "");
+    item.kind === "folder" ? item.path : getParentDir(item.path);
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-[1px]">
-      <div
-        className="fixed inset-0"
-        onClick={onClose}
-        aria-hidden="true"
-      />
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={item.kind === "folder" ? "Folder details" : "File details"}
+      className="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-[1px]"
+    >
+      <div className="fixed inset-0" onClick={onClose} aria-hidden="true" />
       <aside className="relative z-10 flex h-full w-full max-w-md flex-col border-l border-[#252B37] bg-[#151922] p-6 shadow-2xl">
         <div className="flex items-start justify-between gap-3 border-b border-[#252B37] pb-4">
           <div className="flex items-center gap-2.5">
@@ -95,13 +122,19 @@ export function DetailDrawer({
         <div className="mt-5 flex-1 space-y-5 overflow-y-auto">
           <div>
             <div className="mb-1.5 flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-400">Full path</span>
+              <span className="text-xs font-medium text-slate-400">
+                Full path
+              </span>
               <button
                 type="button"
                 onClick={() => void handleCopy()}
                 className="flex items-center gap-1 rounded border border-[#252B37] bg-[#0E1116] px-2 py-0.5 text-xs text-slate-300 transition hover:border-slate-600"
               >
-                {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copied ? (
+                  <Check className="h-3 w-3 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
                 {copied ? "Copied" : "Copy"}
               </button>
             </div>
@@ -128,17 +161,23 @@ export function DetailDrawer({
                   {(item.fileCount ?? 0).toLocaleString()}
                 </dd>
                 <dd className="mt-0.5 text-[11px] text-slate-500">
-                  Avg {item.fileCount ? formatBytes(Math.round(item.sizeBytes / item.fileCount)) : "0 B"}/file
+                  Avg{" "}
+                  {item.fileCount
+                    ? formatBytes(Math.round(item.sizeBytes / item.fileCount))
+                    : "0 B"}
+                  /file
                 </dd>
               </div>
             ) : (
               <div className="rounded-lg border border-[#252B37] bg-[#0B0D12] p-3">
-                <dt className="text-slate-400">Type & modified</dt>
+                <dt className="text-slate-400">Type &amp; modified</dt>
                 <dd className="mt-1 font-mono text-sm font-semibold text-slate-100">
                   {item.extension || "file"}
                 </dd>
                 <dd className="mt-0.5 text-[11px] text-slate-500">
-                  {item.modTime ? new Date(item.modTime).toLocaleString() : "-"}
+                  {item.modTime
+                    ? new Date(item.modTime).toLocaleString()
+                    : "-"}
                 </dd>
               </div>
             )}
@@ -178,7 +217,7 @@ export function DetailDrawer({
             <button
               type="button"
               onClick={() => {
-                onScanPath(item.path);
+                onScanPath(item.path, item.kind);
                 onClose();
               }}
               className="flex w-full items-center gap-2.5 rounded-lg border border-[#252B37] bg-[#0E1116] px-3.5 py-2.5 text-left text-xs font-medium text-slate-200 transition hover:border-emerald-500/60 hover:bg-emerald-500/10"

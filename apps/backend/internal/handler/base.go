@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"mime"
+	"path/filepath"
 	"time"
 
+	"github.com/Sameer16536/go-boilerplate/internal/errs"
 	"github.com/Sameer16536/go-boilerplate/internal/middleware"
 	"github.com/Sameer16536/go-boilerplate/internal/server"
 	"github.com/Sameer16536/go-boilerplate/internal/validation"
@@ -76,8 +79,14 @@ type FileResponseHandler struct {
 }
 
 func (h FileResponseHandler) Handle(c echo.Context, result interface{}) error {
-	data := result.([]byte)
-	c.Response().Header().Set("Content-Disposition", "attachment; filename="+h.filename)
+	data, ok := result.([]byte)
+	if !ok {
+		return errs.NewInternalServerError()
+	}
+	safeName := filepath.Base(h.filename)
+	if cd := mime.FormatMediaType("attachment", map[string]string{"filename": safeName}); cd != "" {
+		c.Response().Header().Set(echo.HeaderContentDisposition, cd)
+	}
 	return c.Blob(h.status, h.contentType, data)
 }
 

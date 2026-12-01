@@ -1,56 +1,66 @@
 # DiskForge
 
-DiskForge is a Windows-first **disk space analyzer, smart junk cleaner, low-storage sequential `.rar` extractor/combiner, and antivirus + static binary inspector** built in **Go** (`apps/backend`) and **React + TypeScript + Tailwind CSS** (`apps/frontend`) on top of `go-boilerplate`.
+DiskForge is a **local, Windows-first PC maintenance workbench** for **disk space analysis, smart junk cleanup, low-storage multi-archive `.rar` extraction/syncing, and transparent antivirus + zero-execution static binary inspection**.
 
-It runs in **Standalone Mode** by default — no PostgreSQL or Redis setup is required to run locally.
+- **100% Local & Private:** Designed to run directly on your individual PC. It binds to `127.0.0.1:8080` by default, stores **zero data externally**, and requires **no cloud hosting, PostgreSQL, or Redis** (Standalone Mode is enabled by default).
+
+---
+
+## Required Downloads & Prerequisites
+
+Install the tools below on your PC before building or running DiskForge:
+
+| Tool | Purpose | Required? | Official Download Link |
+| :--- | :--- | :--- | :--- |
+| **Go (`1.24+`)** | Compiles and runs the local Go backend & CLI | **Required** | [Download Go (`go.dev/dl`)](https://go.dev/dl/) |
+| **Bun (`1.2+`)** | Installs workspace packages & runs frontend scripts | **Required** (or Node.js) | [Download Bun (`bun.sh`)](https://bun.sh/) |
+| **Node.js (`22+`)** | JavaScript runtime for Vite/TypeScript tooling | **Required** | [Download Node.js (`nodejs.org`)](https://nodejs.org/en/download) |
+| **WinRAR / UnRAR** | Extracts `.rar` archives & enables in-memory `.rar` entry inspection (`UnRAR.exe`) | **Required** (or 7-Zip) | [Download WinRAR (`win-rar.com`)](https://www.win-rar.com/download.html) · [CLI UnRAR (`rarlab.com`)](https://www.rarlab.com/rar_add.htm) |
+| **7-Zip** | Alternative `.rar` extractor (`7z.exe`) if WinRAR is not installed | Optional fallback | [Download 7-Zip (`7-zip.org`)](https://www.7-zip.org/download.html) |
+| **Windows Defender** | Malware scanning (`MpCmdRun.exe`) & quarantine inspection | Built into Windows 10/11 | Included with Windows |
+| **ClamAV** | Alternative open-source antivirus CLI (`clamscan`) | Optional alternative | [Download ClamAV (`clamav.net`)](https://www.clamav.net/downloads) |
+| **Git** | Cloning and updating the repository | Optional | [Download Git (`git-scm.com`)](https://git-scm.com/downloads) |
+
+> **Note:** DiskForge automatically searches standard install paths (`C:\Program Files\WinRAR\UnRAR.exe`, `C:\Program Files\7-Zip\7z.exe`, `C:\Program Files\Windows Defender\MpCmdRun.exe`, and `C:\ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe`) as well as your system `PATH`.
 
 ---
 
 ## Key Capabilities
 
 1. **Storage & Installed App Space Analyzer**
-   - Queries live Windows drive capacity (`GetDiskFreeSpaceExW`) and host identity (`hostname`, `username`, mounted drives).
-   - Walks drives/folders using a bounded **min-heap** (`O(TopN)` memory) to report the largest folders, largest files, and space breakdown by file extension (Top 20–500).
+   - Queries live Windows drive capacity (`GetDiskFreeSpaceExW`) and local PC identity (`hostname`, `username`, mounted drives).
+   - Walks drives/folders using a bounded **min-heap** (`O(TopN)` memory) and bottom-up folder rollup to report the largest folders, largest files, and extension breakdown (Top 20–500).
    - Enumerates installed Windows applications from `HKLM` / `WOW6432Node` / `HKCU` Uninstall registry keys.
-   - Displays shortened file names with a slide-over **Detail Drawer** for full path copy and one-click cross-tab actions.
+   - Slide-over **Detail Drawer** for full untruncated path copy and one-click cross-tab actions.
 
 2. **Smart Junk & Temporary File Cleaner**
-   - Scans Windows User Temp (`%TEMP%`), `C:\Windows\Temp`, `CrashDumps`, `go-build` cache, `npm-cache`, `SoftwareDistribution\Download`, and optional stale `.tmp`/`.bak`/`.old`/`.dmp` files (>7 days).
-   - Provides **One-Click Auto-Clean Safe** (deletes only `safe` items, skipping locked/in-use files) and **Manual Selective Delete** with protected system root guards.
+   - Scans `%TEMP%`, `%SystemRoot%\Temp`, `CrashDumps`, `go-build` cache, `npm-cache`, `SoftwareDistribution\Download`, and optional stale `.tmp`/`.bak`/`.old`/`.dmp` files (>7 days).
+   - **Confirmation-guarded** One-Click Safe Auto-Clean and Selective Delete with symlink/junction checks and protected OS path guards.
 
-3. **Low-Storage Sequential `.rar` Extract, Verify, Delete & Combine**
-   - Discovers standalone `.rar` files and multi-volume `.partN.rar` sets (`discoverRarGroups`).
-   - Processes **one archive/group at a time**:
-     1. Optional Windows Defender virus scan (`-DisableRemediation` so nothing is silently deleted).
-     2. Extracts into `output_dir` via `UnRAR.exe` or `7z.exe`.
-     3. Verifies exit code `0`.
-     4. Immediately deletes the `.rar` volume(s) to reclaim storage before moving to the next archive.
-   - Optionally streams all extracted files into one combined file (`combine_file_path`) using a fixed 1 MiB buffer while removing intermediate pieces.
-   - Includes **Dry Run** mode to preview actions safely.
+3. **Multi-Archive Sequential `.rar` Extract, Delete & Sync Pipeline**
+   - **Extract Multiple Archives at Once:** Discover all `.rar` and multi-volume `.partN.rar` sets in a folder and pick specific archives via checkboxes, OR paste multiple `.rar` file paths across different folders (`source_files`).
+   - **Synced Extract → Verify → Delete → Combine Flow:**
+     1. Optional antivirus scan across every volume (`-DisableRemediation` so nothing is silently quarantined).
+     2. Pre-extract **Zip-Slip path traversal check** (`..`, absolute/drive-letter entry paths rejected).
+     3. Extracts each archive group into an **isolated per-group staging directory** inside `output_dir` so pre-existing files are never touched or mixed up.
+     4. Verifies extraction succeeded, then **immediately deletes the source `.rar` volume(s)** to reclaim disk space before moving to the next archive.
+     5. **Syncs extracted files cleanly:** either streams only this run's newly extracted pieces in deterministic order into `combine_file_path` (using a fixed 1 MiB buffer and cleaning up intermediate pieces when `delete_after_extract` is enabled) or moves them cleanly into `output_dir`.
+   - Includes **Dry Run** mode to preview groups, sizes, and missing-part warnings safely.
 
 4. **Transparent Virus Scanner & Zero-Execution Static Inspector**
    - Runs `MpCmdRun.exe -Scan -ScanType 3 -DisableRemediation` (or `clamscan`), computes **SHA-256**, queries Defender signature version (`Get-MpComputerStatus`), and lists `.rar` contents via `UnRAR.exe lb` without extracting to disk.
-   - **Static Behavior Inspector** (`UnRAR.exe p -inul` + Go `debug/pe`): inspects `.exe`, `.dll`, `.bat`, `.ps1`, `.cmd`, `.vbs` entries **in memory without executing or writing executables to disk**, extracting PE imports, risk capabilities, URLs, readable strings, or script source.
-   - **Copy Report for AI / Open in Notepad / VS Code**: saves a safe read-only `.report.txt` file in `apps/backend/logs/inspections/` so you can review or paste it into any AI assistant.
-   - **False-Positive Allowlist**: trust specific SHA-256 hashes (`logs/trusted_hashes.json`) to allow extraction of verified false positives.
+   - **In-Memory Static Behavior Inspector** (`UnRAR.exe p -inul` + Go `debug/pe`): inspects `.exe`, `.dll`, `.bat`, `.ps1`, `.cmd`, `.vbs` entries purely in memory (25 MiB cap, never written to disk or executed), extracting PE imports, risk capabilities, embedded URLs, readable strings, or script preview.
+   - **Copy Report for AI / Open in Notepad / VS Code**: saves a read-only `.report.txt` file in `apps/backend/logs/inspections/`.
+   - **False-Positive Allowlist**: trust verified SHA-256 hashes (`apps/backend/logs/trusted_hashes.json`) using atomic writes.
 
-5. **Persistent Maintenance Logs**
-   - Every backend action, scan, extraction, deletion, and error is logged in JSON lines to `apps/backend/logs/maintenance.log` and viewable in the **Maintenance Logs** tab.
-
----
-
-## Prerequisites
-
-- **Go** `1.24+` (tested with `go1.25.5` on `windows/amd64`)
-- **Node.js** `20+` and **Bun** (`bun install`) or `npm`
-- **WinRAR** (`C:\Program Files\WinRAR\UnRAR.exe`) or **7-Zip** (`C:\Program Files\7-Zip\7z.exe`) for `.rar` extraction and in-memory entry inspection
-- **Windows Defender** (`C:\Program Files\Windows Defender\MpCmdRun.exe`) or **ClamAV** (`clamscan`) for virus scanning
+5. **Persistent Local Maintenance Logs**
+   - All backend actions are logged as pure JSON lines to `apps/backend/logs/maintenance.log` and viewable in the **Maintenance Logs** tab.
 
 ---
 
-## Quick Setup & Running the App
+## Quick Setup & Running Locally
 
-### 1. Install Frontend Dependencies
+### 1. Install JavaScript Dependencies
 From the repository root:
 ```powershell
 bun install
@@ -62,22 +72,23 @@ cd apps/backend
 go build -o diskforge-server.exe ./cmd/go-boilerplate
 .\diskforge-server.exe serve
 ```
-The backend listens on `http://localhost:8080` by default.
-> **Note:** To inspect or restore Windows Defender's Quarantine store from the UI, start `.\diskforge-server.exe serve` from an **Administrator** PowerShell. Normal scanning, storage analysis, junk cleaning, and `.rar` extraction do **not** require Administrator privileges.
+The backend binds locally to **`http://127.0.0.1:8080`** by default (Standalone Mode — no database or Redis needed).
+
+> **Administrator Tip:** To list or restore items from Windows Defender's Quarantine store in the UI, launch `.\diskforge-server.exe serve` from an **Administrator** PowerShell. All other features (storage analysis, junk cleanup, RAR extraction/combining, virus scanning, static inspection) work under a normal user account.
 
 ### 3. Start the Frontend Dashboard
-In a second terminal:
+In a second terminal from `apps/frontend` (or root with `bun run dev`):
 ```powershell
 cd apps/frontend
-npx vite --port 3000
+bun run dev
 ```
-Open **http://localhost:3000** in your browser. Vite proxies `/api/*` and `/status` to `http://localhost:8080`.
+Open **`http://localhost:3000`** in your browser. Vite proxies `/api/*` and `/status` directly to `http://127.0.0.1:8080`.
 
 ---
 
-## CLI Usage (Optional, Without UI)
+## CLI Usage (Without Browser UI)
 
-You can also run every workflow directly from `apps/backend`:
+Every core workflow can also be run directly from `apps/backend`:
 
 ```powershell
 # Analyze disk space and installed apps
@@ -95,36 +106,38 @@ go run ./cmd/go-boilerplate extract -src "D:\Rars" -out "D:\Extracted" -combine 
 
 ---
 
-## HTTP API Endpoints
+## HTTP API Endpoints (Localhost Only)
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/status` | Backend health check |
-| `GET` | `/api/v1/system/info` | Hostname, username, OS/arch, and mounted drives |
+| `GET` | `/api/v1/system/info` | Local PC hostname, username, OS/arch, and mounted drives |
 | `POST` | `/api/v1/storage/analyze` | Analyze folders, files, extensions, and installed apps |
 | `GET` | `/api/v1/storage/apps` | List installed applications and sizes |
 | `POST` | `/api/v1/cleanup/scan` | Scan temp/cache/stale junk locations |
 | `POST` | `/api/v1/cleanup/delete` | Auto-clean safe junk or delete selected paths |
 | `POST` | `/api/v1/rar/scan` | Scan file or folder with Defender/ClamAV + `.rar` listing |
+| `POST` | `/api/v1/rar/discover` | Discover & group `.rar` / `.partN.rar` archives before extraction |
+| `POST` | `/api/v1/rar/extract` | Sequential scan → isolated stage extract → verify → delete → sync/combine |
 | `POST` | `/api/v1/rar/inspect-entry` | Zero-execution in-memory PE/script static analysis |
 | `POST` | `/api/v1/rar/open-in-editor` | Save `.report.txt` and open in Notepad or VS Code |
-| `POST` | `/api/v1/rar/extract` | Sequential scan -> extract -> verify -> delete -> combine |
 | `GET` | `/api/v1/rar/quarantine` | List Defender quarantine & trusted SHA-256 allowlist |
 | `POST` | `/api/v1/rar/trust` | Add SHA-256 to false-positive allowlist |
 | `POST` | `/api/v1/rar/quarantine/restore` | Restore item from Defender quarantine (requires Admin) |
-| `GET` | `/api/v1/logs` | Read recent entries from `logs/maintenance.log` |
+| `GET` | `/api/v1/logs` | Tail recent JSON entries from `logs/maintenance.log` |
 
 ---
 
-## Testing
+## Testing & Verification
 
 ```powershell
 # Backend unit tests
 cd apps/backend
-go test -v ./internal/service/...
+go test -v ./...
 
-# Frontend typecheck & production build
+# Frontend typecheck, lint, & production build
 cd apps/frontend
-npx tsc --noEmit
-npx vite build
+bun run typecheck
+bun run lint
+bun run build
 ```

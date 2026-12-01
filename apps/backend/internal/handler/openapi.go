@@ -3,9 +3,9 @@ package handler
 import (
 	"fmt"
 	"net/http"
-	"os"
 
 	"github.com/Sameer16536/go-boilerplate/internal/server"
+	"github.com/Sameer16536/go-boilerplate/static"
 
 	"github.com/labstack/echo/v4"
 )
@@ -21,16 +21,13 @@ func NewOpenAPIHandler(s *server.Server) *OpenAPIHandler {
 }
 
 func (h *OpenAPIHandler) ServeOpenAPIUI(c echo.Context) error {
-	templateBytes, err := os.ReadFile("static/openapi.html")
-	c.Response().Header().Set("Cache-Control", "no-cache")
+	templateBytes, err := static.Files.ReadFile("openapi.html")
 	if err != nil {
-		return fmt.Errorf("failed to read OpenAPI UI template: %w", err)
+		return fmt.Errorf("failed to read embedded OpenAPI UI template: %w", err)
 	}
+	c.Response().Header().Set("Cache-Control", "no-cache")
 
-	templateString := string(templateBytes)
-
-	err = c.HTML(http.StatusOK, templateString)
-	if err != nil {
+	if err := c.HTML(http.StatusOK, string(templateBytes)); err != nil {
 		return fmt.Errorf("failed to write HTML response: %w", err)
 	}
 

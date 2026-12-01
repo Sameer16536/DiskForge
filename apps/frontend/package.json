@@ -4,16 +4,15 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "wait-on ../../packages/openapi/dist/index.js && vite",
-    "build": "bun install && tsc && env-cmd -f .env.local vite build",
-    "test": "vite test",
+    "dev": "vite",
+    "build": "tsc -b && vite build",
     "preview": "vite preview",
     "lint:fix": "eslint src --fix",
     "lint": "eslint src",
     "format": "prettier . --check",
     "format:fix": "prettier --write .",
     "clean": "rimraf tsconfig.tsbuildinfo .turbo node_modules",
-    "typecheck": "tsc"
+    "typecheck": "tsc -b"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.11",

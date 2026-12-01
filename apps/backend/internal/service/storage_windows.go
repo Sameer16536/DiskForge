@@ -11,7 +11,13 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
+)
+
+var (
+	kernel32DLL             = syscall.NewLazyDLL("kernel32.dll")
+	procGetDiskFreeSpaceExW = kernel32DLL.NewProc("GetDiskFreeSpaceExW")
 )
 
 // getDiskFreeSpace queries the Windows kernel32 GetDiskFreeSpaceExW API for the drive
@@ -34,11 +40,8 @@ func getDiskFreeSpace(targetPath string) (*DiskVolumeInfo, error) {
 		return nil, fmt.Errorf("encode volume path %q: %w", vol, err)
 	}
 
-	kernel32 := syscall.NewLazyDLL("kernel32.dll")
-	proc := kernel32.NewProc("GetDiskFreeSpaceExW")
-
 	var freeBytesAvailable, totalNumberOfBytes, totalNumberOfFreeBytes uint64
-	ret, _, callErr := proc.Call(
+	ret, _, callErr := procGetDiskFreeSpaceExW.Call(
 		uintptr(unsafe.Pointer(ptr)),
 		uintptr(unsafe.Pointer(&freeBytesAvailable)),
 		uintptr(unsafe.Pointer(&totalNumberOfBytes)),
@@ -92,7 +95,10 @@ $items = Get-ItemProperty $paths -ErrorAction SilentlyContinue |
   Select-Object DisplayName, DisplayVersion, Publisher, InstallLocation, EstimatedSize
 $items | ConvertTo-Json -Compress`
 
-	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", psScript)
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command", psScript)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("query installed apps via PowerShell: %w", err)

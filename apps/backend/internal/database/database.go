@@ -51,25 +51,33 @@ func (mt *multiTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data p
 	}
 }
 
-const DatabasePingTimeout = 10
+const DatabasePingTimeout = 10 * time.Second
+
+func BuildDSN(cfg *config.Config) string {
+	q := url.Values{}
+	q.Set("sslmode", cfg.Database.SSLMode)
+	u := &url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(cfg.Database.User, cfg.Database.Password),
+		Host:     net.JoinHostPort(cfg.Database.Host, strconv.Itoa(cfg.Database.Port)),
+		Path:     "/" + cfg.Database.Name,
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
 
 func New(cfg *config.Config, logger *zerolog.Logger, loggerService *loggerConfig.LoggerService) (*Database, error) {
-	hostPort := net.JoinHostPort(cfg.Database.Host, strconv.Itoa(cfg.Database.Port))
-
-	// URL-encode the password
-	encodedPassword := url.QueryEscape(cfg.Database.Password)
-	dsn := fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s",
-		cfg.Database.User,
-		encodedPassword,
-		hostPort,
-		cfg.Database.Name,
-		cfg.Database.SSLMode,
-	)
+	dsn := BuildDSN(cfg)
 
 	pgxPoolConfig, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse pgx pool config: %w", err)
 	}
+
+	pgxPoolConfig.MaxConns = int32(cfg.Database.MaxOpenConns)
+	pgxPoolConfig.MinConns = int32(cfg.Database.MaxIdleConns)
+	pgxPoolConfig.MaxConnLifetime = time.Duration(cfg.Database.ConnMaxLifetime) * time.Second
+	pgxPoolConfig.MaxConnIdleTime = time.Duration(cfg.Database.ConnMaxIdleTime) * time.Second
 
 	// Add New Relic PostgreSQL instrumentation
 	if loggerService != nil && loggerService.GetApplication() != nil {
@@ -107,9 +115,10 @@ func New(cfg *config.Config, logger *zerolog.Logger, loggerService *loggerConfig
 		log:  logger,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), DatabasePingTimeout*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), DatabasePingTimeout)
 	defer cancel()
 	if err = pool.Ping(ctx); err != nil {
+		pool.Close()
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
@@ -119,6 +128,9 @@ func New(cfg *config.Config, logger *zerolog.Logger, loggerService *loggerConfig
 }
 
 func (db *Database) Close() error {
+	if db == nil || db.Pool == nil {
+		return nil
+	}
 	db.log.Info().Msg("closing database connection pool")
 	db.Pool.Close()
 	return nil

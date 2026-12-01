@@ -15,11 +15,17 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/Sameer16536/go-boilerplate/internal/validation"
 )
 
 const maxStaticInspectBytes = 25 * 1024 * 1024 // 25 MiB in-memory cap for safety
 
-var urlRegex = regexp.MustCompile(`https?://[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
+var (
+	urlRegex      = regexp.MustCompile(`https?://[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
+	psEncodedRe   = regexp.MustCompile(`(?i)(?:^|\s)-enc(?:odedcommand)?(?:\s|$)`)
+)
 
 // StaticInspectRequest asks the backend to extract a single entry from a .rar archive
 // into memory (never to disk, never executed) and analyze its PE imports or script text.
@@ -29,13 +35,21 @@ type StaticInspectRequest struct {
 	Password    string `json:"password,omitempty"`
 }
 
-// Validate ensures both ArchivePath and EntryPath are provided.
+// Validate ensures both ArchivePath and EntryPath are provided and safe for CLI execution.
 func (r *StaticInspectRequest) Validate() error {
+	var errs validation.CustomValidationErrors
 	if strings.TrimSpace(r.ArchivePath) == "" {
-		return fmt.Errorf("archive_path is required")
+		errs = append(errs, validation.CustomValidationError{Field: "archive_path", Message: "archive_path is required"})
+	} else if err := validateCLIArg(r.ArchivePath, "archive_path", true); err != nil {
+		errs = append(errs, validation.CustomValidationError{Field: "archive_path", Message: err.Error()})
 	}
 	if strings.TrimSpace(r.EntryPath) == "" {
-		return fmt.Errorf("entry_path is required")
+		errs = append(errs, validation.CustomValidationError{Field: "entry_path", Message: "entry_path is required"})
+	} else if err := validateCLIArg(r.EntryPath, "entry_path", true); err != nil {
+		errs = append(errs, validation.CustomValidationError{Field: "entry_path", Message: err.Error()})
+	}
+	if len(errs) > 0 {
+		return errs
 	}
 	return nil
 }
@@ -88,9 +102,14 @@ func (s *VirusScannerService) InspectArchiveEntry(ctx context.Context, req Stati
 	} else {
 		args = append(args, "-p-")
 	}
-	args = append(args, req.ArchivePath, req.EntryPath)
+	args = append(args, "--", req.ArchivePath, req.EntryPath)
 
-	cmd := exec.CommandContext(ctx, extractorPath, args...)
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, extractorPath, args...)
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &limitedBuffer{buf: &stderrBuf, limit: 8192}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("create stdout pipe: %w", err)
@@ -101,12 +120,21 @@ func (s *VirusScannerService) InspectArchiveEntry(ctx context.Context, req Stati
 
 	limited := io.LimitReader(stdout, maxStaticInspectBytes+1)
 	data, readErr := io.ReadAll(limited)
-	_ = cmd.Wait()
-	if readErr != nil {
-		return nil, fmt.Errorf("read entry stream: %w", readErr)
-	}
-	if len(data) > maxStaticInspectBytes {
+	if readErr != nil || len(data) > maxStaticInspectBytes {
+		// Kill child process first so it cannot block writing to a full stdout pipe.
+		cancel()
+		_ = cmd.Wait()
+		if readErr != nil {
+			return nil, fmt.Errorf("read entry stream: %w", readErr)
+		}
 		return nil, fmt.Errorf("entry exceeds %d MB in-memory static inspection limit", maxStaticInspectBytes/(1024*1024))
+	}
+	if waitErr := cmd.Wait(); waitErr != nil {
+		errOut := strings.TrimSpace(stderrBuf.String())
+		if errOut != "" {
+			return nil, fmt.Errorf("UnRAR failed (%w): %s", waitErr, errOut)
+		}
+		return nil, fmt.Errorf("UnRAR failed: %w", waitErr)
 	}
 	if len(data) == 0 {
 		return nil, fmt.Errorf("entry %q returned 0 bytes (check entry path or archive password)", req.EntryPath)
@@ -180,25 +208,31 @@ func analyzePEBytes(archivePath, entryPath, hashHex string, data []byte) *Static
 	dllSet := make(map[string]struct{})
 	var highHits, medHits []string
 
-	highAPIs := map[string]string{
-		"CreateRemoteThread":        "Process injection (CreateRemoteThread)",
-		"WriteProcessMemory":        "Process memory tampering (WriteProcessMemory)",
-		"VirtualAllocEx":            "Remote memory allocation (VirtualAllocEx)",
-		"SetWindowsHookEx":          "Input/keystroke hooking (SetWindowsHookEx)",
-		"URLDownloadToFile":         "File download from URL (URLDownloadToFile)",
-		"ShellExecute":              "Spawns external commands (ShellExecute)",
-		"WinExec":                   "Executes external programs (WinExec)",
-		"AdjustTokenPrivileges":     "Privilege escalation API (AdjustTokenPrivileges)",
+	highAPIs := []struct {
+		pattern string
+		desc    string
+	}{
+		{"CreateRemoteThread", "Process injection (CreateRemoteThread)"},
+		{"WriteProcessMemory", "Process memory tampering (WriteProcessMemory)"},
+		{"VirtualAllocEx", "Remote memory allocation (VirtualAllocEx)"},
+		{"SetWindowsHookEx", "Input/keystroke hooking (SetWindowsHookEx)"},
+		{"URLDownloadToFile", "File download from URL (URLDownloadToFile)"},
+		{"ShellExecute", "Spawns external commands (ShellExecute)"},
+		{"WinExec", "Executes external programs (WinExec)"},
+		{"AdjustTokenPrivileges", "Privilege escalation API (AdjustTokenPrivileges)"},
 	}
-	medAPIs := map[string]string{
-		"InternetOpen":      "HTTP/Internet access (WinINet)",
-		"HttpSendRequest":   "Outbound HTTP request",
-		"WSAStartup":        "Raw network sockets (Winsock)",
-		"RegSetValue":       "Modifies Windows Registry",
-		"RegCreateKey":      "Creates Windows Registry keys",
-		"CreateProcess":     "Launches child processes",
-		"CryptEncrypt":      "Encryption API (CryptEncrypt)",
-		"BCryptEncrypt":     "Encryption API (BCryptEncrypt)",
+	medAPIs := []struct {
+		pattern string
+		desc    string
+	}{
+		{"InternetOpen", "HTTP/Internet access (WinINet)"},
+		{"HttpSendRequest", "Outbound HTTP request"},
+		{"WSAStartup", "Raw network sockets (Winsock)"},
+		{"RegSetValue", "Modifies Windows Registry"},
+		{"RegCreateKey", "Creates Windows Registry keys"},
+		{"CreateProcess", "Launches child processes"},
+		{"CryptEncrypt", "Encryption API (CryptEncrypt)"},
+		{"BCryptEncrypt", "Encryption API (BCryptEncrypt)"},
 	}
 
 	for _, sym := range symbols {
@@ -207,14 +241,14 @@ func analyzePEBytes(archivePath, entryPath, hashHex string, data []byte) *Static
 		if len(parts) == 2 {
 			dllSet[parts[1]] = struct{}{}
 		}
-		for pattern, desc := range highAPIs {
-			if strings.Contains(apiName, pattern) {
-				highHits = append(highHits, desc)
+		for _, item := range highAPIs {
+			if strings.Contains(apiName, item.pattern) {
+				highHits = append(highHits, item.desc)
 			}
 		}
-		for pattern, desc := range medAPIs {
-			if strings.Contains(apiName, pattern) {
-				medHits = append(medHits, desc)
+		for _, item := range medAPIs {
+			if strings.Contains(apiName, item.pattern) {
+				medHits = append(medHits, item.desc)
 			}
 		}
 	}
@@ -286,7 +320,11 @@ func analyzeScriptBytes(archivePath, entryPath, hashHex string, data []byte) *St
 
 	previewLimit := 4000
 	if len(text) > previewLimit {
-		report.ScriptPreview = text[:previewLimit] + "\n... (truncated)"
+		cut := previewLimit
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		report.ScriptPreview = text[:cut] + "\n... (truncated)"
 	} else {
 		report.ScriptPreview = text
 	}
@@ -296,7 +334,6 @@ func analyzeScriptBytes(archivePath, entryPath, hashHex string, data []byte) *St
 		severity string
 		desc     string
 	}{
-		{"-enc", "high", "Encoded PowerShell command (-enc / -EncodedCommand)"},
 		{"invoke-expression", "high", "Dynamic code execution (Invoke-Expression / iex)"},
 		{"invoke-webrequest", "medium", "Downloads remote content (Invoke-WebRequest)"},
 		{"certutil", "high", "Uses certutil (commonly used to download/decode payloads)"},
@@ -310,6 +347,14 @@ func analyzeScriptBytes(archivePath, entryPath, hashHex string, data []byte) *St
 
 	hasHigh := false
 	hasMed := false
+	if psEncodedRe.MatchString(text) {
+		hasHigh = true
+		report.Capabilities = append(report.Capabilities, CapabilityFlag{
+			Category: "Script keyword",
+			Severity: "high",
+			Evidence: "Encoded PowerShell command (-enc / -EncodedCommand)",
+		})
+	}
 	for _, p := range patterns {
 		if strings.Contains(lower, p.needle) {
 			if p.severity == "high" {
@@ -475,10 +520,32 @@ func (s *VirusScannerService) OpenReportInEditor(editor, fileNameHint, content s
 		if p, err := exec.LookPath("code"); err == nil {
 			bin = p
 		}
+	} else if editor != "" && !strings.EqualFold(editor, "notepad") {
+		return "", fmt.Errorf("unsupported editor %q (use notepad or vscode)", editor)
 	}
 	cmd := exec.Command(bin, outPath)
 	if err := cmd.Start(); err != nil {
 		return outPath, fmt.Errorf("failed to launch %s: %w", bin, err)
 	}
+	go func() {
+		_ = cmd.Wait()
+	}()
 	return outPath, nil
+}
+
+type limitedBuffer struct {
+	buf   *bytes.Buffer
+	limit int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.buf.Len() < l.limit {
+		rem := l.limit - l.buf.Len()
+		if len(p) > rem {
+			l.buf.Write(p[:rem])
+		} else {
+			l.buf.Write(p)
+		}
+	}
+	return len(p), nil
 }

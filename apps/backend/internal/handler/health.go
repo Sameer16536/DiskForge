@@ -40,7 +40,7 @@ func (h *HealthHandler) CheckHealth(c echo.Context) error {
 
 	// Check database connectivity (skipped in standalone mode)
 	if h.server.DB != nil && h.server.DB.Pool != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(c.Request().Context(), 5*time.Second)
 		defer cancel()
 
 		dbStart := time.Now()
@@ -48,7 +48,6 @@ func (h *HealthHandler) CheckHealth(c echo.Context) error {
 			checks["database"] = map[string]interface{}{
 				"status":        "unhealthy",
 				"response_time": time.Since(dbStart).String(),
-				"error":         err.Error(),
 			}
 			isHealthy = false
 			logger.Error().Err(err).Dur("response_time", time.Since(dbStart)).Msg("database health check failed")
@@ -67,11 +66,12 @@ func (h *HealthHandler) CheckHealth(c echo.Context) error {
 				"status":        "healthy",
 				"response_time": time.Since(dbStart).String(),
 			}
-			logger.Info().Dur("response_time", time.Since(dbStart)).Msg("database health check passed")
+			logger.Debug().Dur("response_time", time.Since(dbStart)).Msg("database health check passed")
 		}
 	} else {
 		checks["database"] = map[string]interface{}{
-			"status": "skipped_standalone",
+			"status":        "skipped_standalone",
+			"response_time": "0s",
 		}
 	}
 
@@ -79,7 +79,7 @@ func (h *HealthHandler) CheckHealth(c echo.Context) error {
 
 	// Check Redis connectivity
 	if h.server.Redis != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(c.Request().Context(), 5*time.Second)
 		defer cancel()
 
 		redisStart := time.Now()
@@ -87,8 +87,8 @@ func (h *HealthHandler) CheckHealth(c echo.Context) error {
 			checks["redis"] = map[string]interface{}{
 				"status":        "unhealthy",
 				"response_time": time.Since(redisStart).String(),
-				"error":         err.Error(),
 			}
+			isHealthy = false
 			logger.Error().Err(err).Dur("response_time", time.Since(redisStart)).Msg("redis health check failed")
 			if h.server.LoggerService != nil && h.server.LoggerService.GetApplication() != nil {
 				h.server.LoggerService.GetApplication().RecordCustomEvent(
@@ -105,7 +105,7 @@ func (h *HealthHandler) CheckHealth(c echo.Context) error {
 				"status":        "healthy",
 				"response_time": time.Since(redisStart).String(),
 			}
-			logger.Info().Dur("response_time", time.Since(redisStart)).Msg("redis health check passed")
+			logger.Debug().Dur("response_time", time.Since(redisStart)).Msg("redis health check passed")
 		}
 	}
 
@@ -127,7 +127,7 @@ func (h *HealthHandler) CheckHealth(c echo.Context) error {
 		return c.JSON(http.StatusServiceUnavailable, response)
 	}
 
-	logger.Info().
+	logger.Debug().
 		Dur("total_duration", time.Since(start)).
 		Msg("health check passed")
 

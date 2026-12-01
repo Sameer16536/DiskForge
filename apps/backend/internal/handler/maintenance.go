@@ -3,12 +3,17 @@ package handler
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 
+	"github.com/Sameer16536/go-boilerplate/internal/errs"
 	"github.com/Sameer16536/go-boilerplate/internal/server"
 	"github.com/Sameer16536/go-boilerplate/internal/service"
+	"github.com/Sameer16536/go-boilerplate/internal/validation"
 	"github.com/labstack/echo/v4"
 )
 
@@ -79,6 +84,19 @@ func (h *MaintenanceHandler) ScanPath(c echo.Context) error {
 	)(c)
 }
 
+// DiscoverRarArchives handles POST /api/v1/rar/discover to preview all standalone and
+// multi-volume .rar groups in a folder or explicit file list before extracting.
+func (h *MaintenanceHandler) DiscoverRarArchives(c echo.Context) error {
+	return Handle(
+		h.Handler,
+		func(c echo.Context, req *service.DiscoverRarRequest) (*service.DiscoverRarReport, error) {
+			return h.rarPipeline.Discover(c.Request().Context(), *req)
+		},
+		http.StatusOK,
+		&service.DiscoverRarRequest{},
+	)(c)
+}
+
 // ExtractRarPipeline handles POST /api/v1/rar/extract requests to sequentially scan,
 // extract, verify, and delete .rar archives (and optionally merge into one combined file).
 func (h *MaintenanceHandler) ExtractRarPipeline(c echo.Context) error {
@@ -98,9 +116,11 @@ func (h *MaintenanceHandler) ExtractRarPipeline(c echo.Context) error {
 func (h *MaintenanceHandler) GetMaintenanceLogs(c echo.Context) error {
 	limit := 100
 	if raw := c.QueryParam("limit"); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 1000 {
-			limit = parsed
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 1000 {
+			return errs.NewBadRequestError("limit must be an integer between 1 and 1000", true, nil, nil, nil)
 		}
+		limit = parsed
 	}
 
 	logPath := ""
@@ -110,6 +130,7 @@ func (h *MaintenanceHandler) GetMaintenanceLogs(c echo.Context) error {
 	if logPath == "" {
 		return c.JSON(http.StatusOK, map[string]interface{}{
 			"log_file": "",
+			"count":    0,
 			"entries":  []interface{}{},
 		})
 	}
@@ -119,6 +140,7 @@ func (h *MaintenanceHandler) GetMaintenanceLogs(c echo.Context) error {
 		if os.IsNotExist(err) {
 			return c.JSON(http.StatusOK, map[string]interface{}{
 				"log_file": logPath,
+				"count":    0,
 				"entries":  []interface{}{},
 			})
 		}
@@ -126,31 +148,44 @@ func (h *MaintenanceHandler) GetMaintenanceLogs(c echo.Context) error {
 	}
 	defer f.Close()
 
-	var lines []string
+	// Bound memory read to the tail 4 MiB of the log file so large logs never cause OOM.
+	const maxLogTailBytes int64 = 4 * 1024 * 1024
+	if st, statErr := f.Stat(); statErr == nil && st.Size() > maxLogTailBytes {
+		if _, seekErr := f.Seek(-maxLogTailBytes, io.SeekEnd); seekErr == nil {
+			// Discard partial first line after seeking into the middle of the file.
+			discard := bufio.NewReader(f)
+			_, _ = discard.ReadString('\n')
+		}
+	}
+
+	// Keep only a sliding ring buffer of the latest `limit` lines.
+	ring := make([]string, 0, limit)
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if line != "" {
-			lines = append(lines, line)
+		if line == "" {
+			continue
+		}
+		if len(ring) < limit {
+			ring = append(ring, line)
+		} else {
+			copy(ring, ring[1:])
+			ring[limit-1] = line
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return err
 	}
 
-	if len(lines) > limit {
-		lines = lines[len(lines)-limit:]
-	}
-
-	entries := make([]map[string]interface{}, 0, len(lines))
-	for i := len(lines) - 1; i >= 0; i-- {
+	entries := make([]map[string]interface{}, 0, len(ring))
+	for i := len(ring) - 1; i >= 0; i-- {
 		var parsed map[string]interface{}
-		if err := json.Unmarshal([]byte(lines[i]), &parsed); err == nil {
+		if err := json.Unmarshal([]byte(ring[i]), &parsed); err == nil {
 			entries = append(entries, parsed)
 		} else {
 			entries = append(entries, map[string]interface{}{
-				"message": lines[i],
+				"message": ring[i],
 				"level":   "info",
 			})
 		}
@@ -189,20 +224,49 @@ func (h *MaintenanceHandler) DeleteJunk(c echo.Context) error {
 	)(c)
 }
 
+var sha256HexRegex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
 // TrustHashRequest carries a SHA-256 hash and optional note to add to the false-positive allowlist.
 type TrustHashRequest struct {
 	SHA256 string `json:"sha256"`
 	Note   string `json:"note"`
 }
 
-func (r *TrustHashRequest) Validate() error { return nil }
+func (r *TrustHashRequest) Validate() error {
+	var vErrs validation.CustomValidationErrors
+	if !sha256HexRegex.MatchString(strings.TrimSpace(r.SHA256)) {
+		vErrs = append(vErrs, validation.CustomValidationError{
+			Field:   "sha256",
+			Message: "must be a 64-character hexadecimal SHA-256 digest",
+		})
+	}
+	if len(r.Note) > 500 {
+		vErrs = append(vErrs, validation.CustomValidationError{
+			Field:   "note",
+			Message: "must not exceed 500 characters",
+		})
+	}
+	if len(vErrs) > 0 {
+		return vErrs
+	}
+	return nil
+}
 
 // RestoreQuarantineRequest carries the Defender quarantine item name to restore.
 type RestoreQuarantineRequest struct {
 	Name string `json:"name"`
 }
 
-func (r *RestoreQuarantineRequest) Validate() error { return nil }
+func (r *RestoreQuarantineRequest) Validate() error {
+	trimmed := strings.TrimSpace(r.Name)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "@") {
+		return validation.CustomValidationErrors{{
+			Field:   "name",
+			Message: "is required and must be a valid quarantine item name",
+		}}
+	}
+	return nil
+}
 
 // GetQuarantineAndTrusted handles GET /api/v1/rar/quarantine and returns both
 // Windows Defender quarantined items and the user's false-positive SHA-256 allowlist.
@@ -276,7 +340,25 @@ type OpenInEditorRequest struct {
 	Content  string `json:"content"`
 }
 
-func (r *OpenInEditorRequest) Validate() error { return nil }
+func (r *OpenInEditorRequest) Validate() error {
+	var vErrs validation.CustomValidationErrors
+	if r.Editor != "" && !strings.EqualFold(r.Editor, "notepad") && !strings.EqualFold(r.Editor, "vscode") && !strings.EqualFold(r.Editor, "code") {
+		vErrs = append(vErrs, validation.CustomValidationError{
+			Field:   "editor",
+			Message: "must be 'notepad' or 'vscode'",
+		})
+	}
+	if strings.TrimSpace(r.Content) == "" || len(r.Content) > 2*1024*1024 {
+		vErrs = append(vErrs, validation.CustomValidationError{
+			Field:   "content",
+			Message: "must be non-empty and at most 2 MiB",
+		})
+	}
+	if len(vErrs) > 0 {
+		return vErrs
+	}
+	return nil
+}
 
 // OpenInEditor handles POST /api/v1/rar/open-in-editor to save a safe .txt inspection
 // report in logs/inspections/ and open it in Notepad or VS Code.

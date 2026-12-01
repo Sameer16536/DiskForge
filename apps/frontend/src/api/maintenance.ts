@@ -1,16 +1,47 @@
 import axios from "axios";
 
 /**
- * Base HTTP client for the CustomZip Go backend.
- * In Vite dev mode, relative paths ("") proxy cleanly to http://localhost:8080.
- * In production builds, VITE_API_URL can point to a hosted backend or same-origin.
+ * Base HTTP client for the DiskForge Go backend running locally on the user's PC.
+ * In Vite dev mode, relative paths ("") proxy cleanly to http://127.0.0.1:8080.
  */
 const api = axios.create({
-  baseURL: import.meta.env.DEV ? "" : (import.meta.env.VITE_API_URL || ""),
+  baseURL: import.meta.env.DEV ? "" : import.meta.env.VITE_API_URL || "",
+  timeout: 180_000,
   headers: {
     "Content-Type": "application/json",
   },
 });
+
+/**
+ * Extracts a human-readable error message from Axios/backend HTTPError JSON payloads
+ * so validation and service errors surface cleanly in toasts.
+ */
+export function extractApiError(
+  err: unknown,
+  fallback = "Request failed",
+): string {
+  if (
+    axios.isAxiosError<{
+      error?: string;
+      message?: string;
+      errors?: Array<{ field?: string; error?: string }>;
+    }>(err)
+  ) {
+    const data = err.response?.data;
+    if (data?.errors && data.errors.length > 0) {
+      return data.errors
+        .map((fe) => (fe.field ? `${fe.field}: ${fe.error}` : fe.error))
+        .filter(Boolean)
+        .join("; ");
+    }
+    return data?.error || data?.message || err.message || fallback;
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return axios.isCancel(err);
+}
 
 export interface DiskVolumeInfo {
   path: string;
@@ -209,8 +240,27 @@ export interface ScanRequest {
   include_sha256: boolean;
 }
 
+export interface RarGroup {
+  group_name: string;
+  entry_archive: string;
+  all_volumes: string[];
+  total_bytes: number;
+  total_human: string;
+  is_multi_part: boolean;
+  warning?: string;
+}
+
+export interface DiscoverRarReport {
+  source_dir?: string;
+  total_groups: number;
+  total_bytes: number;
+  total_human: string;
+  groups: RarGroup[];
+}
+
 export interface ExtractRequest {
-  source_dir: string;
+  source_dir?: string;
+  source_files?: string[];
   output_dir: string;
   combine_file_path?: string;
   delete_after_extract: boolean;
@@ -229,6 +279,7 @@ export interface GroupExtractResult {
   scan_status?: ScanStatus;
   scan_sha256?: string;
   extracted: boolean;
+  extracted_files_count?: number;
   deleted: boolean;
   freed_bytes: number;
   free_space_after_bytes?: number;
@@ -238,10 +289,12 @@ export interface GroupExtractResult {
 }
 
 export interface ExtractReport {
-  source_dir: string;
+  source_dir?: string;
+  source_files?: string[];
   output_dir: string;
   combine_file_path?: string;
   combine_file_bytes?: number;
+  combined_pieces?: number;
   dry_run: boolean;
   extractor_tool: string;
   started_at: string;
@@ -270,49 +323,76 @@ export interface MaintenanceLogsResponse {
 }
 
 /** Checks whether the Go backend server is reachable via GET /status. */
-export async function checkBackendHealth(): Promise<{
+export async function checkBackendHealth(signal?: AbortSignal): Promise<{
   status: string;
   environment?: string;
 }> {
-  const { data } = await api.get("/status");
+  const { data } = await api.get<{ status: string; environment?: string }>(
+    "/status",
+    { signal, timeout: 10_000 },
+  );
   return data;
 }
 
 /** Runs storage space analysis for folders, files, extensions, and optionally installed apps. */
 export async function analyzeStorage(
   payload: AnalyzeRequest,
+  signal?: AbortSignal,
 ): Promise<StorageReport> {
   const { data } = await api.post<StorageReport>(
     "/api/v1/storage/analyze",
     payload,
+    { signal, timeout: 600_000 },
   );
   return data;
 }
 
 /** Lists installed applications and their reported disk footprints. */
-export async function listInstalledApps(): Promise<{
+export async function listInstalledApps(signal?: AbortSignal): Promise<{
   count: number;
   apps: AppEntry[];
 }> {
-  const { data } = await api.get("/api/v1/storage/apps");
+  const { data } = await api.get<{ count: number; apps: AppEntry[] }>(
+    "/api/v1/storage/apps",
+    { signal },
+  );
   return data;
 }
 
 /** Scans a file or folder for viruses using Windows Defender or ClamAV. */
 export async function scanForViruses(
   payload: ScanRequest,
+  signal?: AbortSignal,
 ): Promise<ScanReport> {
-  const { data } = await api.post<ScanReport>("/api/v1/rar/scan", payload);
+  const { data } = await api.post<ScanReport>("/api/v1/rar/scan", payload, {
+    signal,
+    timeout: 600_000,
+  });
+  return data;
+}
+
+/** Discovers standalone and multi-volume .rar groups from a folder or explicit file paths. */
+export async function discoverRarArchives(
+  payload: { source_dir?: string; source_files?: string[] },
+  signal?: AbortSignal,
+): Promise<DiscoverRarReport> {
+  const { data } = await api.post<DiscoverRarReport>(
+    "/api/v1/rar/discover",
+    payload,
+    { signal },
+  );
   return data;
 }
 
 /** Runs the sequential RAR scan -> extract -> verify -> delete -> combine pipeline. */
 export async function runRarPipeline(
   payload: ExtractRequest,
+  signal?: AbortSignal,
 ): Promise<ExtractReport> {
   const { data } = await api.post<ExtractReport>(
     "/api/v1/rar/extract",
     payload,
+    { signal, timeout: 1_800_000 },
   );
   return data;
 }
@@ -320,55 +400,89 @@ export async function runRarPipeline(
 /** Fetches recent structured entries from the backend maintenance log file. */
 export async function fetchMaintenanceLogs(
   limit = 100,
+  signal?: AbortSignal,
 ): Promise<MaintenanceLogsResponse> {
-  const { data } = await api.get<MaintenanceLogsResponse>(
-    `/api/v1/logs?limit=${limit}`,
-  );
+  const { data } = await api.get<MaintenanceLogsResponse>("/api/v1/logs", {
+    params: { limit },
+    signal,
+  });
   return data;
 }
 
 /** Fetches host PC identity (hostname, username, OS, mounted drives). */
-export async function fetchSystemInfo(): Promise<SystemInfo> {
-  const { data } = await api.get<SystemInfo>("/api/v1/system/info");
+export async function fetchSystemInfo(
+  signal?: AbortSignal,
+): Promise<SystemInfo> {
+  const { data } = await api.get<SystemInfo>("/api/v1/system/info", {
+    signal,
+    timeout: 15_000,
+  });
   return data;
 }
 
 /** Scans standard Windows temp/cache folders and optional path for junk files. */
-export async function scanJunk(extraPath?: string): Promise<JunkScanReport> {
-  const { data } = await api.post<JunkScanReport>("/api/v1/cleanup/scan", {
-    extra_path: extraPath || undefined,
-  });
+export async function scanJunk(
+  extraPath?: string,
+  signal?: AbortSignal,
+): Promise<JunkScanReport> {
+  const { data } = await api.post<JunkScanReport>(
+    "/api/v1/cleanup/scan",
+    {
+      extra_path: extraPath || undefined,
+    },
+    { signal },
+  );
   return data;
 }
 
 /** Deletes either safe junk automatically or user-selected paths manually. */
-export async function deleteJunk(payload: {
-  paths?: string[];
-  auto_safe_only: boolean;
-}): Promise<DeleteJunkReport> {
-  const { data } = await api.post<DeleteJunkReport>("/api/v1/cleanup/delete", {
-    paths: payload.paths || [],
-    auto_safe_only: payload.auto_safe_only,
-  });
+export async function deleteJunk(
+  payload: {
+    paths?: string[];
+    auto_safe_only: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<DeleteJunkReport> {
+  const { data } = await api.post<DeleteJunkReport>(
+    "/api/v1/cleanup/delete",
+    {
+      paths: payload.paths || [],
+      auto_safe_only: payload.auto_safe_only,
+    },
+    { signal },
+  );
   return data;
 }
 
 /** Fetches Windows Defender quarantine list and trusted false-positive SHA-256 hashes. */
-export async function fetchQuarantineAndTrusted(): Promise<QuarantineResponse> {
-  const { data } = await api.get<QuarantineResponse>("/api/v1/rar/quarantine");
+export async function fetchQuarantineAndTrusted(
+  signal?: AbortSignal,
+): Promise<QuarantineResponse> {
+  const { data } = await api.get<QuarantineResponse>("/api/v1/rar/quarantine", {
+    signal,
+  });
   return data;
 }
 
 /** Adds a SHA-256 hash to the false-positive allowlist so RAR extraction can proceed. */
-export async function trustHash(sha256: string, note?: string): Promise<void> {
-  await api.post("/api/v1/rar/trust", { sha256, note });
+export async function trustHash(
+  sha256: string,
+  note?: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await api.post("/api/v1/rar/trust", { sha256, note }, { signal });
 }
 
 /** Attempts to restore a quarantined false-positive item via Windows Defender. */
 export async function restoreQuarantinedItem(
   name: string,
+  signal?: AbortSignal,
 ): Promise<{ restored: boolean; output: string }> {
-  const { data } = await api.post("/api/v1/rar/quarantine/restore", { name });
+  const { data } = await api.post<{ restored: boolean; output: string }>(
+    "/api/v1/rar/quarantine/restore",
+    { name },
+    { signal },
+  );
   return data;
 }
 
@@ -376,6 +490,7 @@ export async function restoreQuarantinedItem(
 export async function inspectArchiveEntry(
   archivePath: string,
   entryPath: string,
+  signal?: AbortSignal,
 ): Promise<StaticInspectReport> {
   const { data } = await api.post<StaticInspectReport>(
     "/api/v1/rar/inspect-entry",
@@ -383,6 +498,7 @@ export async function inspectArchiveEntry(
       archive_path: archivePath,
       entry_path: entryPath,
     },
+    { signal },
   );
   return data;
 }
@@ -392,19 +508,25 @@ export async function openInspectionInEditor(
   editor: "notepad" | "vscode",
   fileName: string,
   content: string,
+  signal?: AbortSignal,
 ): Promise<{ opened: boolean; path: string }> {
-  const { data } = await api.post("/api/v1/rar/open-in-editor", {
-    editor,
-    file_name: fileName,
-    content,
-  });
+  const { data } = await api.post<{ opened: boolean; path: string }>(
+    "/api/v1/rar/open-in-editor",
+    {
+      editor,
+      file_name: fileName,
+      content,
+    },
+    { signal },
+  );
   return data;
 }
 
 /** Formats a raw byte count into human-readable IEC units for UI display. */
 export function formatBytes(bytes: number): string {
-  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
-  const units = ["KB", "MB", "GB", "TB", "PB"];
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ["KB", "MB", "GB", "TB", "PB", "EB"];
   let val = bytes / 1024;
   let idx = 0;
   while (val >= 1024 && idx < units.length - 1) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -59,12 +60,19 @@ func New(cfg *config.Config, logger *zerolog.Logger, loggerService *loggerPkg.Lo
 		defer cancel()
 
 		if err := redisClient.Ping(ctx).Err(); err != nil {
-			logger.Error().Err(err).Msg("Failed to connect to Redis, continuing without Redis")
+			logger.Error().Err(err).Msg("failed to connect to Redis, continuing without Redis")
+			_ = redisClient.Close()
+			redisClient = nil
 		} else {
 			jobService = job.NewJobService(logger, cfg)
 			jobService.InitHandlers(cfg, logger)
 			if err := jobService.Start(); err != nil {
-				return nil, err
+				jobService.Stop()
+				_ = redisClient.Close()
+				if db != nil {
+					_ = db.Close()
+				}
+				return nil, fmt.Errorf("start background job server: %w", err)
 			}
 		}
 	} else {
@@ -84,12 +92,14 @@ func New(cfg *config.Config, logger *zerolog.Logger, loggerService *loggerPkg.Lo
 }
 
 func (s *Server) SetupHTTPServer(handler http.Handler) {
+	addr := net.JoinHostPort(s.Config.Server.Host, s.Config.Server.Port)
 	s.httpServer = &http.Server{
-		Addr:         ":" + s.Config.Server.Port,
-		Handler:      handler,
-		ReadTimeout:  time.Duration(s.Config.Server.ReadTimeout) * time.Second,
-		WriteTimeout: time.Duration(s.Config.Server.WriteTimeout) * time.Second,
-		IdleTimeout:  time.Duration(s.Config.Server.IdleTimeout) * time.Second,
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Duration(s.Config.Server.ReadTimeout) * time.Second,
+		WriteTimeout:      time.Duration(s.Config.Server.WriteTimeout) * time.Second,
+		IdleTimeout:       time.Duration(s.Config.Server.IdleTimeout) * time.Second,
 	}
 }
 
@@ -99,30 +109,47 @@ func (s *Server) Start() error {
 	}
 
 	s.Logger.Info().
-		Str("port", s.Config.Server.Port).
+		Str("addr", s.httpServer.Addr).
 		Str("env", s.Config.Primary.Env).
 		Msg("starting server")
 
 	return s.httpServer.ListenAndServe()
 }
 
-// Shutdown gracefully stops the HTTP server, database pool (if initialized), and job worker.
+// Shutdown gracefully stops all initialized components without aborting on the first error.
 func (s *Server) Shutdown(ctx context.Context) error {
+	var errs []error
+
 	if s.httpServer != nil {
 		if err := s.httpServer.Shutdown(ctx); err != nil {
-			return fmt.Errorf("failed to shutdown HTTP server: %w", err)
+			errs = append(errs, fmt.Errorf("failed to shutdown HTTP server: %w", err))
+		}
+	}
+
+	if s.Job != nil {
+		done := make(chan struct{})
+		go func() {
+			s.Job.Stop()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			errs = append(errs, fmt.Errorf("timed out stopping job service: %w", ctx.Err()))
+		}
+	}
+
+	if s.Redis != nil {
+		if err := s.Redis.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close Redis client: %w", err))
 		}
 	}
 
 	if s.DB != nil {
 		if err := s.DB.Close(); err != nil {
-			return fmt.Errorf("failed to close database connection: %w", err)
+			errs = append(errs, fmt.Errorf("failed to close database connection: %w", err))
 		}
 	}
 
-	if s.Job != nil {
-		s.Job.Stop()
-	}
-
-	return nil
+	return errors.Join(errs...)
 }

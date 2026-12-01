@@ -10,18 +10,27 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Sameer16536/go-boilerplate/internal/validation"
 	"github.com/rs/zerolog"
 )
 
 var multiVolumePartRegex = regexp.MustCompile(`(?i)^(.*?)\.part(\d+)\.rar$`)
 
+var allowedExtractors = map[string]string{
+	"unrar.exe": "unrar",
+	"unrar":     "unrar",
+	"7z.exe":    "7z",
+	"7z":        "7z",
+}
+
 // RarPipelineService orchestrates low-storage sequential .rar extraction:
 // for each archive (or multi-volume set), it optionally scans for viruses, extracts
-// into OutputDir, verifies extraction, immediately deletes the .rar source(s) to reclaim
-// disk space, and optionally merges extracted files into one combined output file.
+// into an isolated staging directory, verifies extraction, immediately deletes the .rar
+// source(s) to reclaim disk space, and optionally streams extracted files into one combined file.
 type RarPipelineService struct {
 	logger  *zerolog.Logger
 	scanner *VirusScannerService
@@ -30,15 +39,62 @@ type RarPipelineService struct {
 // NewRarPipelineService creates a RarPipelineService backed by the given maintenance logger
 // and VirusScannerService.
 func NewRarPipelineService(logger *zerolog.Logger, scanner *VirusScannerService) *RarPipelineService {
+	if logger == nil {
+		nop := zerolog.Nop()
+		logger = &nop
+	}
 	return &RarPipelineService{
 		logger:  logger,
 		scanner: scanner,
 	}
 }
 
+// DiscoverRarRequest configures archive discovery from a directory and/or explicit file list.
+type DiscoverRarRequest struct {
+	SourceDir   string   `json:"source_dir,omitempty"`
+	SourceFiles []string `json:"source_files,omitempty"`
+}
+
+// Validate checks that at least one of SourceDir or SourceFiles is provided.
+func (r *DiscoverRarRequest) Validate() error {
+	hasDir := strings.TrimSpace(r.SourceDir) != ""
+	hasFiles := len(r.SourceFiles) > 0
+	if !hasDir && !hasFiles {
+		return validation.CustomValidationErrors{{
+			Field:   "source_dir",
+			Message: "either source_dir or source_files is required",
+		}}
+	}
+	if hasDir && (strings.ContainsRune(r.SourceDir, '\x00') || strings.HasPrefix(strings.TrimSpace(r.SourceDir), `\\`)) {
+		return validation.CustomValidationErrors{{
+			Field:   "source_dir",
+			Message: "source_dir must be a valid local path",
+		}}
+	}
+	for _, f := range r.SourceFiles {
+		if strings.ContainsRune(f, '\x00') || strings.HasPrefix(strings.TrimSpace(f), `\\`) {
+			return validation.CustomValidationErrors{{
+				Field:   "source_files",
+				Message: "source_files must contain valid local paths",
+			}}
+		}
+	}
+	return nil
+}
+
+// DiscoverRarReport returns all discovered standalone and multi-volume RAR groups.
+type DiscoverRarReport struct {
+	SourceDir   string     `json:"source_dir,omitempty"`
+	TotalGroups int        `json:"total_groups"`
+	TotalBytes  int64      `json:"total_bytes"`
+	TotalHuman  string     `json:"total_human"`
+	Groups      []RarGroup `json:"groups"`
+}
+
 // ExtractRequest configures a sequential extract-verify-delete-combine pipeline run.
 type ExtractRequest struct {
-	SourceDir          string   `json:"source_dir"`
+	SourceDir          string   `json:"source_dir,omitempty"`
+	SourceFiles        []string `json:"source_files,omitempty"`
 	OutputDir          string   `json:"output_dir"`
 	CombineFilePath    string   `json:"combine_file_path,omitempty"`
 	DeleteAfterExtract bool     `json:"delete_after_extract"`
@@ -50,76 +106,137 @@ type ExtractRequest struct {
 	TrustedHashes      []string `json:"trusted_hashes,omitempty"`
 }
 
-// Validate checks required directories and ensures OutputDir is distinct from SourceDir
+// Validate checks required directories/files and ensures OutputDir is distinct from SourceDir
 // when CombineFilePath is used. Implements validation.Validatable.
 func (r *ExtractRequest) Validate() error {
-	if strings.TrimSpace(r.SourceDir) == "" {
-		return fmt.Errorf("source_dir is required")
+	var errs validation.CustomValidationErrors
+
+	hasDir := strings.TrimSpace(r.SourceDir) != ""
+	hasFiles := len(r.SourceFiles) > 0
+	if !hasDir && !hasFiles {
+		errs = append(errs, validation.CustomValidationError{
+			Field:   "source_dir",
+			Message: "either source_dir or source_files is required",
+		})
 	}
 	if strings.TrimSpace(r.OutputDir) == "" {
-		return fmt.Errorf("output_dir is required")
+		errs = append(errs, validation.CustomValidationError{
+			Field:   "output_dir",
+			Message: "output_dir is required",
+		})
+	}
+
+	if hasDir && (strings.ContainsRune(r.SourceDir, '\x00') || strings.HasPrefix(strings.TrimSpace(r.SourceDir), `\\`)) {
+		errs = append(errs, validation.CustomValidationError{
+			Field:   "source_dir",
+			Message: "source_dir must be a valid local path",
+		})
+	}
+	if strings.ContainsRune(r.OutputDir, '\x00') || strings.HasPrefix(strings.TrimSpace(r.OutputDir), `\\`) {
+		errs = append(errs, validation.CustomValidationError{
+			Field:   "output_dir",
+			Message: "output_dir must be a valid local path",
+		})
+	}
+	for _, f := range r.SourceFiles {
+		if strings.ContainsRune(f, '\x00') || strings.HasPrefix(strings.TrimSpace(f), `\\`) {
+			errs = append(errs, validation.CustomValidationError{
+				Field:   "source_files",
+				Message: "source_files must contain valid local paths",
+			})
+			break
+		}
+	}
+
+	if strings.TrimSpace(r.CombineFilePath) != "" {
+		if strings.ContainsRune(r.CombineFilePath, '\x00') || strings.HasPrefix(strings.TrimSpace(r.CombineFilePath), `\\`) {
+			errs = append(errs, validation.CustomValidationError{
+				Field:   "combine_file_path",
+				Message: "combine_file_path must be a valid local path",
+			})
+		} else {
+			outAbs, errOut := filepath.Abs(r.OutputDir)
+			combAbs, errComb := filepath.Abs(r.CombineFilePath)
+			if errOut == nil && errComb == nil && strings.EqualFold(filepath.Clean(outAbs), filepath.Clean(combAbs)) {
+				errs = append(errs, validation.CustomValidationError{
+					Field:   "combine_file_path",
+					Message: "combine_file_path must be a file path, not output_dir itself",
+				})
+			}
+			if hasDir {
+				srcAbs, errSrc := filepath.Abs(r.SourceDir)
+				if errSrc == nil && errOut == nil && strings.EqualFold(filepath.Clean(srcAbs), filepath.Clean(outAbs)) {
+					errs = append(errs, validation.CustomValidationError{
+						Field:   "output_dir",
+						Message: "output_dir must be distinct from source_dir when combine_file_path is set",
+					})
+				}
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return errs
 	}
 	return nil
 }
 
-// rarGroup represents either a single standalone .rar file or a multi-volume .partN.rar set
+// RarGroup represents either a single standalone .rar file or a multi-volume .partN.rar set
 // that must be extracted together before its source volumes can be safely deleted.
-type rarGroup struct {
+type RarGroup struct {
 	GroupName    string   `json:"group_name"`
 	EntryArchive string   `json:"entry_archive"`
 	AllVolumes   []string `json:"all_volumes"`
 	TotalBytes   int64    `json:"total_bytes"`
+	TotalHuman   string   `json:"total_human"`
 	IsMultiPart  bool     `json:"is_multi_part"`
+	Warning      string   `json:"warning,omitempty"`
 }
 
-// GroupExtractResult records the outcome of processing one rarGroup.
+// GroupExtractResult records the outcome of processing one RarGroup.
 type GroupExtractResult struct {
-	GroupName      string     `json:"group_name"`
-	EntryArchive   string     `json:"entry_archive"`
-	Volumes        []string   `json:"volumes"`
-	ArchiveBytes   int64      `json:"archive_bytes"`
-	ScanStatus     ScanStatus `json:"scan_status,omitempty"`
-	ScanSHA256     string     `json:"scan_sha256,omitempty"`
-	Extracted      bool       `json:"extracted"`
-	Deleted        bool       `json:"deleted"`
-	FreedBytes     int64      `json:"freed_bytes"`
-	FreeSpaceAfter int64      `json:"free_space_after_bytes,omitempty"`
-	SkippedReason  string     `json:"skipped_reason,omitempty"`
-	Error          string     `json:"error,omitempty"`
-	DurationMs     int64      `json:"duration_ms"`
+	GroupName           string     `json:"group_name"`
+	EntryArchive        string     `json:"entry_archive"`
+	Volumes             []string   `json:"volumes"`
+	ArchiveBytes        int64      `json:"archive_bytes"`
+	ScanStatus          ScanStatus `json:"scan_status,omitempty"`
+	ScanSHA256          string     `json:"scan_sha256,omitempty"`
+	Extracted           bool       `json:"extracted"`
+	ExtractedFilesCount int        `json:"extracted_files_count"`
+	Deleted             bool       `json:"deleted"`
+	FreedBytes          int64      `json:"freed_bytes"`
+	FreeSpaceAfter      int64      `json:"free_space_after_bytes,omitempty"`
+	SkippedReason       string     `json:"skipped_reason,omitempty"`
+	Error               string     `json:"error,omitempty"`
+	DurationMs          int64      `json:"duration_ms"`
 }
 
 // ExtractReport summarizes the entire sequential .rar extraction and optional combine run.
 type ExtractReport struct {
-	SourceDir         string               `json:"source_dir"`
-	OutputDir         string               `json:"output_dir"`
-	CombineFilePath   string               `json:"combine_file_path,omitempty"`
-	CombineFileBytes  int64                `json:"combine_file_bytes,omitempty"`
-	DryRun            bool                 `json:"dry_run"`
-	ExtractorTool     string               `json:"extractor_tool"`
-	StartedAt         time.Time            `json:"started_at"`
-	DurationMs        int64                `json:"duration_ms"`
-	TotalGroups       int                  `json:"total_groups"`
-	ExtractedGroups   int                  `json:"extracted_groups"`
-	DeletedGroups     int                  `json:"deleted_groups"`
-	SkippedGroups     int                  `json:"skipped_groups"`
-	TotalFreedBytes   int64                `json:"total_freed_bytes"`
-	TotalFreedHuman   string               `json:"total_freed_human"`
-	Results           []GroupExtractResult `json:"results"`
+	SourceDir        string               `json:"source_dir,omitempty"`
+	SourceFiles      []string             `json:"source_files,omitempty"`
+	OutputDir        string               `json:"output_dir"`
+	CombineFilePath  string               `json:"combine_file_path,omitempty"`
+	CombineFileBytes int64                `json:"combine_file_bytes,omitempty"`
+	CombinedPieces   int                  `json:"combined_pieces,omitempty"`
+	DryRun           bool                 `json:"dry_run"`
+	ExtractorTool    string               `json:"extractor_tool"`
+	StartedAt        time.Time            `json:"started_at"`
+	DurationMs       int64                `json:"duration_ms"`
+	TotalGroups      int                  `json:"total_groups"`
+	ExtractedGroups  int                  `json:"extracted_groups"`
+	DeletedGroups    int                  `json:"deleted_groups"`
+	SkippedGroups    int                  `json:"skipped_groups"`
+	TotalFreedBytes  int64                `json:"total_freed_bytes"`
+	TotalFreedHuman  string               `json:"total_freed_human"`
+	Results          []GroupExtractResult `json:"results"`
 }
 
 // DetectExtractor locates WinRAR's UnRAR.exe, 7-Zip's 7z.exe, or CLI equivalents in PATH
 // and returns the executable path and tool kind ("unrar" or "7z").
 func DetectExtractor(customPath string) (string, string, error) {
 	if strings.TrimSpace(customPath) != "" {
-		if _, err := os.Stat(customPath); err != nil {
-			return "", "", fmt.Errorf("configured extractor %q not found: %w", customPath, err)
-		}
-		kind := "unrar"
-		if strings.Contains(strings.ToLower(filepath.Base(customPath)), "7z") {
-			kind = "7z"
-		}
-		return customPath, kind, nil
+		return validateToolBinary(customPath, allowedExtractors)
 	}
 
 	candidates := []struct {
@@ -149,27 +266,54 @@ func DetectExtractor(customPath string) (string, string, error) {
 	return "", "", fmt.Errorf("no RAR extractor found (checked WinRAR UnRAR.exe and 7-Zip 7z.exe)")
 }
 
-// Run discovers .rar archives in req.SourceDir, groups multi-volume sets, and for each group:
-// 1) scans for viruses (if req.ScanBeforeExtract), 2) extracts into req.OutputDir,
-// 3) verifies extraction, 4) deletes the .rar source(s) (if req.DeleteAfterExtract && !req.DryRun).
-// If req.CombineFilePath is set, extracted files are streamed into a single combined file afterward.
+// Discover discovers .rar archive groups from SourceFiles and/or SourceDir without extracting.
+func (p *RarPipelineService) Discover(_ context.Context, req DiscoverRarRequest) (*DiscoverRarReport, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+
+	groups, resolvedSource, err := resolveArchiveGroups(req.SourceDir, req.SourceFiles)
+	if err != nil {
+		return nil, err
+	}
+
+	var totalBytes int64
+	for _, g := range groups {
+		totalBytes += g.TotalBytes
+	}
+
+	return &DiscoverRarReport{
+		SourceDir:   resolvedSource,
+		TotalGroups: len(groups),
+		TotalBytes:  totalBytes,
+		TotalHuman:  FormatBytes(totalBytes),
+		Groups:      groups,
+	}, nil
+}
+
+// Run discovers .rar archives from req.SourceFiles and/or req.SourceDir, groups multi-volume
+// sets, and for each group sequentially:
+// 1) scans for viruses (if req.ScanBeforeExtract),
+// 2) extracts into an isolated staging directory inside req.OutputDir,
+// 3) verifies extraction and checks for Zip-Slip path traversal,
+// 4) deletes the .rar source volume(s) (if req.DeleteAfterExtract && !req.DryRun),
+// 5) syncs extracted files either into req.CombineFilePath (streaming with 1 MiB buffer)
+//    or cleanly into req.OutputDir without clobbering unrelated files.
 func (p *RarPipelineService) Run(ctx context.Context, req ExtractRequest) (*ExtractReport, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
 
-	absSource, err := filepath.Abs(req.SourceDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve source_dir %q: %w", req.SourceDir, err)
-	}
 	absOutput, err := filepath.Abs(req.OutputDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve output_dir %q: %w", req.OutputDir, err)
 	}
 
-	if _, err := os.Stat(absSource); err != nil {
-		return nil, fmt.Errorf("stat source_dir %q: %w", absSource, err)
+	groups, absSource, err := resolveArchiveGroups(req.SourceDir, req.SourceFiles)
+	if err != nil {
+		return nil, err
 	}
+
 	if !req.DryRun {
 		if err := os.MkdirAll(absOutput, 0o755); err != nil {
 			return nil, fmt.Errorf("create output_dir %q: %w", absOutput, err)
@@ -181,15 +325,19 @@ func (p *RarPipelineService) Run(ctx context.Context, req ExtractRequest) (*Extr
 		return nil, err
 	}
 
-	groups, err := discoverRarGroups(absSource)
-	if err != nil {
-		return nil, err
+	var scannerPath, scannerEngine string
+	if req.ScanBeforeExtract && p.scanner != nil {
+		scannerPath, scannerEngine, err = DetectScanner(req.ScannerPath)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	start := time.Now()
 	p.logger.Info().
 		Str("operation", "rar_pipeline").
 		Str("source_dir", absSource).
+		Int("source_files_count", len(req.SourceFiles)).
 		Str("output_dir", absOutput).
 		Str("extractor", extractorPath).
 		Int("groups", len(groups)).
@@ -200,6 +348,7 @@ func (p *RarPipelineService) Run(ctx context.Context, req ExtractRequest) (*Extr
 
 	report := &ExtractReport{
 		SourceDir:       absSource,
+		SourceFiles:     req.SourceFiles,
 		OutputDir:       absOutput,
 		CombineFilePath: req.CombineFilePath,
 		DryRun:          req.DryRun,
@@ -209,11 +358,26 @@ func (p *RarPipelineService) Run(ctx context.Context, req ExtractRequest) (*Extr
 		Results:         make([]GroupExtractResult, 0, len(groups)),
 	}
 
-	for _, g := range groups {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	var combineSink *combineWriter
+	if !req.DryRun && strings.TrimSpace(req.CombineFilePath) != "" && len(groups) > 0 {
+		combineSink, err = newCombineWriter(req.CombineFilePath)
+		if err != nil {
+			return nil, err
 		}
-		res := p.processGroup(ctx, g, absOutput, extractorPath, extractorKind, req)
+		defer func() {
+			if combineSink != nil {
+				combineSink.abort()
+			}
+		}()
+	}
+
+	runStamp := time.Now().UnixNano()
+	for idx, g := range groups {
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		stageDir := filepath.Join(absOutput, fmt.Sprintf(".diskforge-stage-%d-%d", runStamp, idx))
+		res := p.processGroup(ctx, g, absOutput, stageDir, extractorPath, extractorKind, scannerPath, scannerEngine, req, combineSink)
 		report.Results = append(report.Results, res)
 
 		if res.Extracted {
@@ -222,19 +386,35 @@ func (p *RarPipelineService) Run(ctx context.Context, req ExtractRequest) (*Extr
 		if res.Deleted {
 			report.DeletedGroups++
 			report.TotalFreedBytes += res.FreedBytes
+		} else if res.FreedBytes > 0 {
+			report.TotalFreedBytes += res.FreedBytes
 		}
 		if res.SkippedReason != "" {
 			report.SkippedGroups++
 		}
 	}
 
-	if !req.DryRun && strings.TrimSpace(req.CombineFilePath) != "" && report.ExtractedGroups > 0 {
-		combinedBytes, combineErr := p.combineExtractedFiles(ctx, absOutput, req.CombineFilePath, req.DeleteAfterExtract)
-		if combineErr != nil {
-			p.logger.Error().Err(combineErr).Str("combine_file", req.CombineFilePath).Msg("failed to combine extracted files")
-			return report, combineErr
+	if combineSink != nil {
+		if report.ExtractedGroups > 0 {
+			written, pieces, commitErr := combineSink.commit()
+			combineSink = nil
+			if commitErr != nil {
+				p.logger.Error().Err(commitErr).Str("combine_file", req.CombineFilePath).Msg("failed to finalize combined output file")
+				return report, commitErr
+			}
+			report.CombineFileBytes = written
+			report.CombinedPieces = pieces
+			p.logger.Info().
+				Str("operation", "rar_combine").
+				Str("combine_file", report.CombineFilePath).
+				Int("pieces", pieces).
+				Int64("total_bytes", written).
+				Str("total_human", FormatBytes(written)).
+				Msg("combined extracted files into single output")
+		} else {
+			combineSink.abort()
+			combineSink = nil
 		}
-		report.CombineFileBytes = combinedBytes
 	}
 
 	report.DurationMs = time.Since(start).Milliseconds()
@@ -253,15 +433,19 @@ func (p *RarPipelineService) Run(ctx context.Context, req ExtractRequest) (*Extr
 	return report, nil
 }
 
-// processGroup handles virus scanning, extraction, verification, and source deletion
-// for a single rarGroup while logging disk space reclaimed after each step.
+// processGroup handles virus scanning, Zip-Slip pre-check, isolated staging extraction,
+// verification, source deletion, and output/combine syncing for a single RarGroup.
 func (p *RarPipelineService) processGroup(
 	ctx context.Context,
-	g rarGroup,
+	g RarGroup,
 	absOutput string,
+	stageDir string,
 	extractorPath string,
 	extractorKind string,
+	scannerPath string,
+	scannerEngine string,
 	req ExtractRequest,
+	combineSink *combineWriter,
 ) GroupExtractResult {
 	start := time.Now()
 	res := GroupExtractResult{
@@ -274,14 +458,15 @@ func (p *RarPipelineService) processGroup(
 	// Step 1: Optional virus scan on all volumes in the group before extracting.
 	if req.ScanBeforeExtract && p.scanner != nil {
 		for _, vol := range g.AllVolumes {
-			scanRes, err := p.scanner.ScanSingleFile(ctx, vol, req.ScannerPath, true)
-			if err != nil {
+			absVol, absErr := filepath.Abs(vol)
+			if absErr != nil {
 				res.ScanStatus = ScanStatusError
-				res.Error = fmt.Sprintf("virus scan error on %s: %v", vol, err)
+				res.Error = fmt.Sprintf("resolve volume %s: %v", vol, absErr)
 				res.SkippedReason = "virus_scan_error"
 				res.DurationMs = time.Since(start).Milliseconds()
 				return res
 			}
+			scanRes := p.scanner.scanWithEngine(ctx, absVol, scannerPath, scannerEngine, true)
 			res.ScanStatus = scanRes.Status
 			res.ScanSHA256 = scanRes.SHA256
 			if scanRes.Status != ScanStatusClean {
@@ -311,62 +496,162 @@ func (p *RarPipelineService) processGroup(
 	// Step 2: Dry-run short-circuit after optional scan.
 	if req.DryRun {
 		res.SkippedReason = "dry_run"
+		if g.Warning != "" {
+			res.Error = g.Warning
+		}
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 
-	// Step 3: Extract the group using UnRAR.exe or 7z.exe.
-	if err := runExtractor(ctx, extractorPath, extractorKind, g.EntryArchive, absOutput, req.Password); err != nil {
+	// Step 2b: Pre-inspect archive entries for Zip-Slip / path traversal before extraction.
+	if err := validateArchiveSafety(ctx, extractorPath, extractorKind, g.EntryArchive, req.Password); err != nil {
+		res.Error = err.Error()
+		res.SkippedReason = "unsafe_archive_entry"
+		p.logger.Error().Err(err).Str("group", g.GroupName).Msg("blocked archive extraction due to unsafe entry path")
+		res.DurationMs = time.Since(start).Milliseconds()
+		return res
+	}
+
+	// Step 3: Extract into an isolated staging directory so extracted files are strictly
+	// tracked and never confused with pre-existing files in absOutput.
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		res.Error = fmt.Sprintf("create staging directory: %v", err)
+		res.DurationMs = time.Since(start).Milliseconds()
+		return res
+	}
+	defer func() {
+		_ = os.RemoveAll(stageDir)
+	}()
+
+	if err := runExtractor(ctx, extractorPath, extractorKind, g.EntryArchive, stageDir, req.Password); err != nil {
 		res.Error = err.Error()
 		p.logger.Error().Err(err).Str("group", g.GroupName).Str("archive", g.EntryArchive).Msg("archive extraction failed; keeping source archive")
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
+
+	stagedFiles, err := collectSafeStagedFiles(stageDir)
+	if err != nil {
+		res.Error = err.Error()
+		p.logger.Error().Err(err).Str("group", g.GroupName).Msg("extracted output verification failed; keeping source archive")
+		res.DurationMs = time.Since(start).Milliseconds()
+		return res
+	}
 	res.Extracted = true
+	res.ExtractedFilesCount = len(stagedFiles)
 
 	// Step 4: Delete source .rar volume(s) immediately after verified extraction to reclaim space.
 	if req.DeleteAfterExtract {
 		var freed int64
+		allDeleted := true
 		for _, vol := range g.AllVolumes {
 			st, statErr := os.Stat(vol)
 			if err := os.Remove(vol); err != nil {
+				allDeleted = false
 				p.logger.Error().Err(err).Str("volume", vol).Msg("failed to delete source RAR volume after extraction")
 				res.Error = fmt.Sprintf("extracted ok, but failed to delete %s: %v", vol, err)
-				res.DurationMs = time.Since(start).Milliseconds()
-				return res
+				break
 			}
 			if statErr == nil {
 				freed += st.Size()
 			}
 		}
-		res.Deleted = true
 		res.FreedBytes = freed
+		res.Deleted = allDeleted
 		if diskInfo, err := getDiskFreeSpace(absOutput); err == nil {
 			res.FreeSpaceAfter = diskInfo.FreeBytes
 		}
-		p.logger.Info().
-			Str("operation", "rar_pipeline").
-			Str("group", g.GroupName).
-			Str("freed", FormatBytes(freed)).
-			Str("free_after", FormatBytes(res.FreeSpaceAfter)).
-			Msg("extracted and deleted RAR group to reclaim storage")
+		if allDeleted {
+			p.logger.Info().
+				Str("operation", "rar_pipeline").
+				Str("group", g.GroupName).
+				Int("extracted_files", len(stagedFiles)).
+				Str("freed", FormatBytes(freed)).
+				Str("free_after", FormatBytes(res.FreeSpaceAfter)).
+				Msg("extracted and deleted RAR group to reclaim storage")
+		}
+	}
+
+	// Step 5: Sync newly extracted files either into the combined output stream or into absOutput.
+	if combineSink != nil {
+		for _, fPath := range stagedFiles {
+			if ctx.Err() != nil {
+				res.Error = ctx.Err().Error()
+				res.DurationMs = time.Since(start).Milliseconds()
+				return res
+			}
+			if err := combineSink.appendFile(ctx, fPath); err != nil {
+				res.Error = err.Error()
+				res.DurationMs = time.Since(start).Milliseconds()
+				return res
+			}
+			if req.DeleteAfterExtract {
+				_ = os.Remove(fPath)
+			} else if err := moveStagedFileToOutput(stageDir, fPath, absOutput); err != nil {
+				res.Error = err.Error()
+				res.DurationMs = time.Since(start).Milliseconds()
+				return res
+			}
+		}
+	} else {
+		for _, fPath := range stagedFiles {
+			if err := moveStagedFileToOutput(stageDir, fPath, absOutput); err != nil {
+				res.Error = err.Error()
+				res.DurationMs = time.Since(start).Milliseconds()
+				return res
+			}
+		}
 	}
 
 	res.DurationMs = time.Since(start).Milliseconds()
 	return res
 }
 
+func resolveArchiveGroups(sourceDir string, sourceFiles []string) ([]RarGroup, string, error) {
+	if len(sourceFiles) > 0 {
+		groups, err := discoverRarGroupsFromPaths(sourceFiles)
+		if err != nil {
+			return nil, "", err
+		}
+		absDir := ""
+		if strings.TrimSpace(sourceDir) != "" {
+			if d, err := filepath.Abs(sourceDir); err == nil {
+				absDir = d
+			}
+		}
+		return groups, absDir, nil
+	}
+
+	absSource, err := filepath.Abs(sourceDir)
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve source_dir %q: %w", sourceDir, err)
+	}
+	info, err := os.Stat(absSource)
+	if err != nil {
+		return nil, "", fmt.Errorf("stat source_dir %q: %w", absSource, err)
+	}
+	if !info.IsDir() {
+		if strings.ToLower(filepath.Ext(absSource)) != ".rar" {
+			return nil, "", fmt.Errorf("source path %q is neither a directory nor a .rar archive", absSource)
+		}
+		groups, err := discoverRarGroupsFromPaths([]string{absSource})
+		return groups, filepath.Dir(absSource), err
+	}
+
+	groups, err := discoverRarGroups(absSource)
+	return groups, absSource, err
+}
+
 // discoverRarGroups finds .rar files in sourceDir, groups multi-volume .partN.rar sets
-// by base name so they are extracted together, and returns them sorted deterministically.
-func discoverRarGroups(sourceDir string) ([]rarGroup, error) {
+// by directory and base name so they are extracted together, and returns them sorted numerically.
+func discoverRarGroups(sourceDir string) ([]RarGroup, error) {
 	entries, err := os.ReadDir(sourceDir)
 	if err != nil {
 		return nil, fmt.Errorf("read source_dir %q: %w", sourceDir, err)
 	}
 
-	multiMap := make(map[string][]string)
-	var singles []string
-
+	var paths []string
+	sizeMap := make(map[string]int64, len(entries))
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -376,44 +661,147 @@ func discoverRarGroups(sourceDir string) ([]rarGroup, error) {
 			continue
 		}
 		fullPath := filepath.Join(sourceDir, name)
+		paths = append(paths, fullPath)
+		if info, err := e.Info(); err == nil {
+			sizeMap[fullPath] = info.Size()
+		}
+	}
+
+	return groupRarPaths(paths, sizeMap)
+}
+
+func discoverRarGroupsFromPaths(rawPaths []string) ([]RarGroup, error) {
+	seen := make(map[string]struct{}, len(rawPaths))
+	var paths []string
+	sizeMap := make(map[string]int64, len(rawPaths))
+
+	for _, raw := range rawPaths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		absPath, err := filepath.Abs(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("resolve archive %q: %w", raw, err)
+		}
+		key := strings.ToLower(filepath.Clean(absPath))
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return nil, fmt.Errorf("stat archive %q: %w", absPath, err)
+		}
+		if info.IsDir() {
+			dirGroups, err := discoverRarGroups(absPath)
+			if err != nil {
+				return nil, err
+			}
+			for _, dg := range dirGroups {
+				for _, v := range dg.AllVolumes {
+					vKey := strings.ToLower(filepath.Clean(v))
+					if _, dup := seen[vKey]; !dup {
+						seen[vKey] = struct{}{}
+						paths = append(paths, v)
+						if st, stErr := os.Stat(v); stErr == nil {
+							sizeMap[v] = st.Size()
+						}
+					}
+				}
+			}
+			continue
+		}
+		if strings.ToLower(filepath.Ext(absPath)) != ".rar" {
+			return nil, fmt.Errorf("file %q is not a .rar archive", absPath)
+		}
+		paths = append(paths, absPath)
+		sizeMap[absPath] = info.Size()
+	}
+
+	return groupRarPaths(paths, sizeMap)
+}
+
+func groupRarPaths(paths []string, sizeMap map[string]int64) ([]RarGroup, error) {
+	type multiKey struct {
+		dir  string
+		base string
+	}
+	multiMap := make(map[multiKey][]string)
+	multiDisplayName := make(map[multiKey]string)
+	var singles []string
+
+	for _, fullPath := range paths {
+		name := filepath.Base(fullPath)
 		if m := multiVolumePartRegex.FindStringSubmatch(name); len(m) == 3 {
-			base := strings.ToLower(m[1])
-			multiMap[base] = append(multiMap[base], fullPath)
+			key := multiKey{
+				dir:  strings.ToLower(filepath.Dir(fullPath)),
+				base: strings.ToLower(m[1]),
+			}
+			multiMap[key] = append(multiMap[key], fullPath)
+			if _, ok := multiDisplayName[key]; !ok {
+				multiDisplayName[key] = strings.ToLower(m[1])
+			}
 		} else {
 			singles = append(singles, fullPath)
 		}
 	}
 
-	groups := make([]rarGroup, 0, len(multiMap)+len(singles))
+	groups := make([]RarGroup, 0, len(multiMap)+len(singles))
 
-	for base, vols := range multiMap {
-		sort.Strings(vols)
+	for key, vols := range multiMap {
+		sort.Slice(vols, func(i, j int) bool {
+			mi := multiVolumePartRegex.FindStringSubmatch(filepath.Base(vols[i]))
+			mj := multiVolumePartRegex.FindStringSubmatch(filepath.Base(vols[j]))
+			if len(mi) == 3 && len(mj) == 3 {
+				ni, errI := strconv.Atoi(mi[2])
+				nj, errJ := strconv.Atoi(mj[2])
+				if errI == nil && errJ == nil && ni != nj {
+					return ni < nj
+				}
+			}
+			return vols[i] < vols[j]
+		})
 		var total int64
 		for _, v := range vols {
-			if st, err := os.Stat(v); err == nil {
+			if sz, ok := sizeMap[v]; ok {
+				total += sz
+			} else if st, err := os.Stat(v); err == nil {
 				total += st.Size()
 			}
 		}
-		groups = append(groups, rarGroup{
-			GroupName:    base,
+		warning := ""
+		if firstMatch := multiVolumePartRegex.FindStringSubmatch(filepath.Base(vols[0])); len(firstMatch) == 3 {
+			if partNum, err := strconv.Atoi(firstMatch[2]); err == nil && partNum > 1 {
+				warning = fmt.Sprintf("starts at part %d (missing part 1 volume)", partNum)
+			}
+		}
+		groups = append(groups, RarGroup{
+			GroupName:    multiDisplayName[key],
 			EntryArchive: vols[0],
 			AllVolumes:   vols,
 			TotalBytes:   total,
+			TotalHuman:   FormatBytes(total),
 			IsMultiPart:  len(vols) > 1,
+			Warning:      warning,
 		})
 	}
 
 	sort.Strings(singles)
 	for _, sPath := range singles {
-		var size int64
-		if st, err := os.Stat(sPath); err == nil {
-			size = st.Size()
+		size := sizeMap[sPath]
+		if size == 0 {
+			if st, err := os.Stat(sPath); err == nil {
+				size = st.Size()
+			}
 		}
-		groups = append(groups, rarGroup{
+		groups = append(groups, RarGroup{
 			GroupName:    filepath.Base(sPath),
 			EntryArchive: sPath,
 			AllVolumes:   []string{sPath},
 			TotalBytes:   size,
+			TotalHuman:   FormatBytes(size),
 			IsMultiPart:  false,
 		})
 	}
@@ -425,9 +813,62 @@ func discoverRarGroups(sourceDir string) ([]rarGroup, error) {
 	return groups, nil
 }
 
+// validateArchiveSafety inspects archive entry names before extracting to prevent Zip-Slip
+// path traversal (`..`, rooted paths, or Windows drive-qualified entry paths).
+func validateArchiveSafety(ctx context.Context, extractorPath, kind, archivePath, password string) error {
+	if err := validateCLIArg(archivePath, "archive_path", true); err != nil {
+		return err
+	}
+	if kind != "unrar" {
+		// For 7z, rely on staging isolation + post-extract path boundary validation.
+		return nil
+	}
+
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	args := []string{"lb"}
+	if password != "" {
+		args = append(args, "-p"+password)
+	} else {
+		args = append(args, "-p-")
+	}
+	args = append(args, "--", archivePath)
+
+	out, err := exec.CommandContext(cmdCtx, extractorPath, args...).Output()
+	if err != nil {
+		// Let runExtractor surface the authoritative extraction/password error if listing fails.
+		return nil
+	}
+
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		entry := strings.TrimSpace(rawLine)
+		if entry == "" {
+			continue
+		}
+		norm := strings.ReplaceAll(entry, `\`, `/`)
+		if strings.HasPrefix(norm, "/") || (len(norm) >= 2 && norm[1] == ':') {
+			return fmt.Errorf("unsafe absolute entry path in archive: %q", entry)
+		}
+		for _, seg := range strings.Split(norm, "/") {
+			if seg == ".." {
+				return fmt.Errorf("unsafe path traversal segment in archive: %q", entry)
+			}
+		}
+	}
+	return nil
+}
+
 // runExtractor invokes UnRAR.exe or 7z.exe to extract archivePath into outputDir,
 // overwriting existing files non-interactively (-o+ -y).
 func runExtractor(ctx context.Context, extractorPath, kind, archivePath, outputDir, password string) error {
+	if err := validateCLIArg(archivePath, "archive_path", true); err != nil {
+		return err
+	}
+
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+
 	var args []string
 	if kind == "7z" {
 		args = []string{"x", "-y", "-o" + outputDir}
@@ -436,9 +877,9 @@ func runExtractor(ctx context.Context, extractorPath, kind, archivePath, outputD
 		} else {
 			args = append(args, "-p-")
 		}
-		args = append(args, archivePath)
+		args = append(args, "--", archivePath)
 	} else {
-		// UnRAR.exe syntax: UnRAR.exe x -o+ -y [-p<pass>|-p-] <archive> <dest\>
+		// UnRAR.exe syntax: UnRAR.exe x -o+ -y [-p<pass>|-p-] -- <archive> <dest\>
 		args = []string{"x", "-o+", "-y"}
 		if password != "" {
 			args = append(args, "-p"+password)
@@ -449,10 +890,10 @@ func runExtractor(ctx context.Context, extractorPath, kind, archivePath, outputD
 		if !strings.HasSuffix(destWithSlash, string(os.PathSeparator)) {
 			destWithSlash += string(os.PathSeparator)
 		}
-		args = append(args, archivePath, destWithSlash)
+		args = append(args, "--", archivePath, destWithSlash)
 	}
 
-	cmd := exec.CommandContext(ctx, extractorPath, args...)
+	cmd := exec.CommandContext(cmdCtx, extractorPath, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s failed for %q: %w (output: %s)", filepath.Base(extractorPath), archivePath, err, strings.TrimSpace(string(out)))
@@ -460,9 +901,126 @@ func runExtractor(ctx context.Context, extractorPath, kind, archivePath, outputD
 	return nil
 }
 
+func collectSafeStagedFiles(stageDir string) ([]string, error) {
+	absStage, err := filepath.Abs(stageDir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	err = filepath.WalkDir(absStage, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("archive extracted unsupported symlink %q", d.Name())
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(absStage, path)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return fmt.Errorf("extracted file escaped staging directory: %q", path)
+		}
+		files = append(files, path)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func moveStagedFileToOutput(stageDir, stagedPath, absOutput string) error {
+	rel, err := filepath.Rel(stageDir, stagedPath)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return fmt.Errorf("invalid staged relative path for %q", stagedPath)
+	}
+	destPath := filepath.Join(absOutput, rel)
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return fmt.Errorf("create destination directory for %q: %w", destPath, err)
+	}
+	// Replace pre-existing target if present (matching -o+ / -y semantics).
+	if _, err := os.Lstat(destPath); err == nil {
+		if err := os.Remove(destPath); err != nil {
+			return fmt.Errorf("replace existing output file %q: %w", destPath, err)
+		}
+	}
+	if err := os.Rename(stagedPath, destPath); err != nil {
+		return fmt.Errorf("move extracted file to %q: %w", destPath, err)
+	}
+	return nil
+}
+
+type combineWriter struct {
+	finalPath string
+	tmpPath   string
+	outFile   *os.File
+	buf       []byte
+	written   int64
+	pieces    int
+}
+
+func newCombineWriter(combinePath string) (*combineWriter, error) {
+	absCombine, err := filepath.Abs(combinePath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve combine_file_path %q: %w", combinePath, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absCombine), 0o755); err != nil {
+		return nil, fmt.Errorf("create parent dir for %q: %w", absCombine, err)
+	}
+	tmpPath := absCombine + ".diskforge-tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open combined output %q: %w", tmpPath, err)
+	}
+	return &combineWriter{
+		finalPath: absCombine,
+		tmpPath:   tmpPath,
+		outFile:   f,
+		buf:       make([]byte, 1024*1024),
+	}, nil
+}
+
+func (cw *combineWriter) appendFile(ctx context.Context, fPath string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	inFile, err := os.Open(fPath)
+	if err != nil {
+		return fmt.Errorf("open extracted piece %q: %w", fPath, err)
+	}
+	n, copyErr := io.CopyBuffer(cw.outFile, inFile, cw.buf)
+	_ = inFile.Close()
+	if copyErr != nil {
+		return fmt.Errorf("append %q to combined file: %w", fPath, copyErr)
+	}
+	cw.written += n
+	cw.pieces++
+	return nil
+}
+
+func (cw *combineWriter) commit() (int64, int, error) {
+	if err := cw.outFile.Close(); err != nil {
+		_ = os.Remove(cw.tmpPath)
+		return cw.written, cw.pieces, fmt.Errorf("close combined output %q: %w", cw.finalPath, err)
+	}
+	if err := os.Rename(cw.tmpPath, cw.finalPath); err != nil {
+		_ = os.Remove(cw.tmpPath)
+		return cw.written, cw.pieces, fmt.Errorf("finalize combined output %q: %w", cw.finalPath, err)
+	}
+	return cw.written, cw.pieces, nil
+}
+
+func (cw *combineWriter) abort() {
+	if cw.outFile != nil {
+		_ = cw.outFile.Close()
+	}
+	_ = os.Remove(cw.tmpPath)
+}
+
 // combineExtractedFiles streams all files in outputDir in sorted path order into combinePath
-// using a fixed 1 MiB buffer (constant memory). When deletePieces is true, each intermediate
-// extracted file is deleted immediately after being appended to keep peak disk usage minimal.
+// using a fixed 1 MiB buffer (constant memory). Kept for standalone/test utility usage.
 func (p *RarPipelineService) combineExtractedFiles(ctx context.Context, outputDir, combinePath string, deletePieces bool) (int64, error) {
 	absCombine, err := filepath.Abs(combinePath)
 	if err != nil {
@@ -472,13 +1030,26 @@ func (p *RarPipelineService) combineExtractedFiles(ctx context.Context, outputDi
 		return 0, fmt.Errorf("create parent dir for %q: %w", absCombine, err)
 	}
 
+	combineInfo, statCombineErr := os.Stat(absCombine)
+
 	var files []string
 	err = filepath.WalkDir(outputDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() || path == absCombine {
+		if d.IsDir() {
 			return nil
+		}
+		if strings.EqualFold(filepath.Clean(path), filepath.Clean(absCombine)) {
+			return nil
+		}
+		if statCombineErr == nil {
+			if info, err := d.Info(); err == nil && os.SameFile(info, combineInfo) {
+				return nil
+			}
 		}
 		files = append(files, path)
 		return nil
@@ -488,44 +1059,43 @@ func (p *RarPipelineService) combineExtractedFiles(ctx context.Context, outputDi
 	}
 	sort.Strings(files)
 
-	outFile, err := os.OpenFile(absCombine, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	cw, err := newCombineWriter(absCombine)
 	if err != nil {
-		return 0, fmt.Errorf("open combined output %q: %w", absCombine, err)
+		return 0, err
 	}
-	defer outFile.Close()
-
-	buf := make([]byte, 1024*1024)
-	var totalWritten int64
+	committed := false
+	defer func() {
+		if !committed {
+			cw.abort()
+		}
+	}()
 
 	for _, fPath := range files {
-		if ctx.Err() != nil {
-			return totalWritten, ctx.Err()
+		if err := cw.appendFile(ctx, fPath); err != nil {
+			return cw.written, err
 		}
-		inFile, err := os.Open(fPath)
-		if err != nil {
-			return totalWritten, fmt.Errorf("open extracted piece %q: %w", fPath, err)
-		}
-		n, copyErr := io.CopyBuffer(outFile, inFile, buf)
-		_ = inFile.Close()
-		if copyErr != nil {
-			return totalWritten, fmt.Errorf("append %q to combined file: %w", fPath, copyErr)
-		}
-		totalWritten += n
-
 		if deletePieces {
-			_ = os.Remove(fPath)
+			if remErr := os.Remove(fPath); remErr != nil {
+				p.logger.Warn().Err(remErr).Str("piece", fPath).Msg("failed to remove intermediate extracted piece")
+			}
 		}
 	}
+
+	written, pieces, err := cw.commit()
+	if err != nil {
+		return written, err
+	}
+	committed = true
 
 	p.logger.Info().
 		Str("operation", "rar_combine").
 		Str("combine_file", absCombine).
-		Int("pieces", len(files)).
-		Int64("total_bytes", totalWritten).
-		Str("total_human", FormatBytes(totalWritten)).
+		Int("pieces", pieces).
+		Int64("total_bytes", written).
+		Str("total_human", FormatBytes(written)).
 		Msg("combined extracted files into single output")
 
-	return totalWritten, nil
+	return written, nil
 }
 
 // isHashAllowed checks whether sha256 matches either the per-request TrustedHashes

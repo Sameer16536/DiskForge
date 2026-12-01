@@ -16,13 +16,18 @@ func NewRouter(s *server.Server, h *handler.Handlers, services *service.Services
 	middlewares := middleware.NewMiddlewares(s)
 
 	router := echo.New()
+	router.IPExtractor = echo.ExtractIPDirect()
 
 	router.HTTPErrorHandler = middlewares.Global.GlobalErrorHandler
 
-	// global middlewares
+	// global middlewares (Recover and RequestID must wrap outer layers)
 	router.Use(
+		middlewares.Global.Recover(),
+		middleware.RequestID(),
+		middlewares.Global.CORS(),
+		middlewares.Global.Secure(),
 		echoMiddleware.RateLimiterWithConfig(echoMiddleware.RateLimiterConfig{
-			Store: echoMiddleware.NewRateLimiterMemoryStore(rate.Limit(20)),
+			Store: echoMiddleware.NewRateLimiterMemoryStore(rate.Limit(60)),
 			DenyHandler: func(c echo.Context, identifier string, err error) error {
 				// Record rate limit hit metrics
 				if rateLimitMiddleware := middlewares.RateLimit; rateLimitMiddleware != nil {
@@ -37,30 +42,29 @@ func NewRouter(s *server.Server, h *handler.Handlers, services *service.Services
 					Str("ip", c.RealIP()).
 					Msg("rate limit exceeded")
 
+				c.Response().Header().Set("Retry-After", "1")
 				return echo.NewHTTPError(http.StatusTooManyRequests, "Rate limit exceeded")
 			},
 		}),
-		middlewares.Global.CORS(),
-		middlewares.Global.Secure(),
-		middleware.RequestID(),
 		middlewares.Tracing.NewRelicMiddleware(),
 		middlewares.Tracing.EnhanceTracing(),
 		middlewares.ContextEnhancer.EnhanceContext(),
 		middlewares.Global.RequestLogger(),
-		middlewares.Global.Recover(),
 	)
 
 	// register system routes
 	registerSystemRoutes(router, h)
 
-	// register versioned routes
+	// register versioned routes (protected against cross-site browser requests on local PC)
 	v1 := router.Group("/api/v1")
+	v1.Use(middlewares.Global.LocalOriginGuard())
 	v1.GET("/system/info", h.Maintenance.GetSystemInfo)
 	v1.POST("/storage/analyze", h.Maintenance.AnalyzeStorage)
 	v1.GET("/storage/apps", h.Maintenance.ListInstalledApps)
 	v1.POST("/cleanup/scan", h.Maintenance.ScanJunk)
 	v1.POST("/cleanup/delete", h.Maintenance.DeleteJunk)
 	v1.POST("/rar/scan", h.Maintenance.ScanPath)
+	v1.POST("/rar/discover", h.Maintenance.DiscoverRarArchives)
 	v1.POST("/rar/extract", h.Maintenance.ExtractRarPipeline)
 	v1.POST("/rar/inspect-entry", h.Maintenance.InspectArchiveEntry)
 	v1.POST("/rar/open-in-editor", h.Maintenance.OpenInEditor)

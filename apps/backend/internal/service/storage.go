@@ -23,6 +23,10 @@ type StorageService struct {
 
 // NewStorageService constructs a StorageService bound to the provided maintenance logger.
 func NewStorageService(logger *zerolog.Logger) *StorageService {
+	if logger == nil {
+		nop := zerolog.Nop()
+		logger = &nop
+	}
 	return &StorageService{logger: logger}
 }
 
@@ -279,7 +283,7 @@ func (s *StorageService) GetSystemInfo() *SystemInfo {
 	}
 }
 
-// walkDirectory recursively traverses absRoot, accumulates recursive folder sizes,
+// walkDirectory recursively traverses absRoot, accumulates folder sizes bottom-up in O(folders),
 // tracks largest files using a bounded min-heap of size topN, and returns topN items.
 // Respects ctx cancellation and skips unreadable entries while logging them.
 func (s *StorageService) walkDirectory(ctx context.Context, absRoot string, topN int) (*walkAggregation, error) {
@@ -338,51 +342,62 @@ func (s *StorageService) walkDirectory(ctx context.Context, absRoot string, topN
 		es.TotalBytes += size
 
 		// Maintain bounded min-heap of size topN for O(topN) memory usage.
-		if topFilesHeap.Len() < topN {
-			heap.Push(topFilesHeap, FileEntry{
-				Path:      path,
-				SizeBytes: size,
-				SizeHuman: FormatBytes(size),
-				Extension: ext,
-				ModTime:   info.ModTime().UTC(),
-			})
-		} else if size > (*topFilesHeap)[0].SizeBytes {
-			(*topFilesHeap)[0] = FileEntry{
-				Path:      path,
-				SizeBytes: size,
-				SizeHuman: FormatBytes(size),
-				Extension: ext,
-				ModTime:   info.ModTime().UTC(),
+		if topN > 0 {
+			if topFilesHeap.Len() < topN {
+				heap.Push(topFilesHeap, FileEntry{
+					Path:      path,
+					SizeBytes: size,
+					Extension: ext,
+					ModTime:   info.ModTime().UTC(),
+				})
+			} else if size > (*topFilesHeap)[0].SizeBytes {
+				(*topFilesHeap)[0] = FileEntry{
+					Path:      path,
+					SizeBytes: size,
+					Extension: ext,
+					ModTime:   info.ModTime().UTC(),
+				}
+				heap.Fix(topFilesHeap, 0)
 			}
-			heap.Fix(topFilesHeap, 0)
 		}
 
-		// Propagate file size up to every ancestor directory up to absRoot so folder totals
-		// reflect full recursive disk usage.
-		cur := filepath.Dir(path)
-		for {
-			acc, exists := folderMap[cur]
-			if !exists {
-				acc = &folderAcc{}
-				folderMap[cur] = acc
-			}
-			acc.size += size
-			acc.files++
-
-			if cur == absRoot {
-				break
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				break
-			}
-			cur = parent
+		// Accumulate direct file size into immediate parent directory; rolled up bottom-up below.
+		parent := filepath.Dir(path)
+		acc, exists := folderMap[parent]
+		if !exists {
+			acc = &folderAcc{}
+			folderMap[parent] = acc
 		}
+		acc.size += size
+		acc.files++
 
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("walk directory %q: %w", absRoot, err)
+	}
+
+	// Roll up folder totals from deepest directories to absRoot in O(folders log folders).
+	dirPaths := make([]string, 0, len(folderMap))
+	for p := range folderMap {
+		dirPaths = append(dirPaths, p)
+	}
+	sort.Slice(dirPaths, func(i, j int) bool {
+		return len(dirPaths[i]) > len(dirPaths[j])
+	})
+	for _, p := range dirPaths {
+		if p == absRoot {
+			continue
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			continue
+		}
+		if pAcc, ok := folderMap[parent]; ok {
+			acc := folderMap[p]
+			pAcc.size += acc.size
+			pAcc.files += acc.files
+		}
 	}
 
 	folders := make([]FolderEntry, 0, len(folderMap))
@@ -397,7 +412,7 @@ func (s *StorageService) walkDirectory(ctx context.Context, absRoot string, topN
 	sort.Slice(folders, func(i, j int) bool {
 		return folders[i].SizeBytes > folders[j].SizeBytes
 	})
-	if len(folders) > topN {
+	if topN >= 0 && len(folders) > topN {
 		folders = folders[:topN]
 	}
 
@@ -406,6 +421,9 @@ func (s *StorageService) walkDirectory(ctx context.Context, absRoot string, topN
 	sort.Slice(topFiles, func(i, j int) bool {
 		return topFiles[i].SizeBytes > topFiles[j].SizeBytes
 	})
+	for i := range topFiles {
+		topFiles[i].SizeHuman = FormatBytes(topFiles[i].SizeBytes)
+	}
 
 	exts := make([]ExtensionStat, 0, len(extMap))
 	for _, es := range extMap {
@@ -415,7 +433,7 @@ func (s *StorageService) walkDirectory(ctx context.Context, absRoot string, topN
 	sort.Slice(exts, func(i, j int) bool {
 		return exts[i].TotalBytes > exts[j].TotalBytes
 	})
-	if len(exts) > topN {
+	if topN >= 0 && len(exts) > topN {
 		exts = exts[:topN]
 	}
 
@@ -432,18 +450,18 @@ func (s *StorageService) walkDirectory(ctx context.Context, absRoot string, topN
 
 // FormatBytes formats a byte count into a human-readable IEC string (e.g. "1.50 GB").
 func FormatBytes(bytes int64) string {
+	if bytes <= 0 {
+		return "0 B"
+	}
 	const unit = 1024
 	if bytes < unit {
 		return fmt.Sprintf("%d B", bytes)
 	}
+	suffixes := []string{"KB", "MB", "GB", "TB", "PB", "EB"}
 	div, exp := int64(unit), 0
-	for n := bytes / unit; n >= unit; n /= unit {
+	for n := bytes / unit; n >= unit && exp < len(suffixes)-1; n /= unit {
 		div *= unit
 		exp++
-	}
-	suffixes := []string{"KB", "MB", "GB", "TB", "PB"}
-	if exp >= len(suffixes) {
-		exp = len(suffixes) - 1
 	}
 	return fmt.Sprintf("%.2f %s", float64(bytes)/float64(div), suffixes[exp])
 }

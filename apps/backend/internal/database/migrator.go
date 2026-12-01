@@ -5,9 +5,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
-	"net"
-	"net/url"
-	"strconv"
+	"time"
 
 	"github.com/Sameer16536/go-boilerplate/internal/config"
 
@@ -20,23 +18,17 @@ import (
 var migrations embed.FS
 
 func Migrate(ctx context.Context, logger *zerolog.Logger, cfg *config.Config) error {
-	hostPort := net.JoinHostPort(cfg.Database.Host, strconv.Itoa(cfg.Database.Port))
-
-	// URL-encode the password
-	encodedPassword := url.QueryEscape(cfg.Database.Password)
-	dsn := fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s",
-		cfg.Database.User,
-		encodedPassword,
-		hostPort,
-		cfg.Database.Name,
-		cfg.Database.SSLMode,
-	)
+	dsn := BuildDSN(cfg)
 
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
-		return err
+		return fmt.Errorf("connecting to database for migration: %w", err)
 	}
-	defer conn.Close(ctx)
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(closeCtx)
+	}()
 
 	m, err := tern.NewMigrator(ctx, conn, "schema_version")
 	if err != nil {
@@ -51,10 +43,10 @@ func Migrate(ctx context.Context, logger *zerolog.Logger, cfg *config.Config) er
 	}
 	from, err := m.GetCurrentVersion(ctx)
 	if err != nil {
-		return fmt.Errorf("retreiving current database migration version")
+		return fmt.Errorf("retrieving current database migration version: %w", err)
 	}
 	if err := m.Migrate(ctx); err != nil {
-		return err
+		return fmt.Errorf("running database migrations: %w", err)
 	}
 	if from == int32(len(m.Migrations)) {
 		logger.Info().Msgf("database schema up to date, version %d", len(m.Migrations))

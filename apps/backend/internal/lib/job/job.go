@@ -1,15 +1,19 @@
 package job
 
 import (
+	"context"
+
 	"github.com/Sameer16536/go-boilerplate/internal/config"
+	"github.com/Sameer16536/go-boilerplate/internal/lib/email"
 	"github.com/hibiken/asynq"
 	"github.com/rs/zerolog"
 )
 
 type JobService struct {
-	Client *asynq.Client
-	server *asynq.Server
-	logger *zerolog.Logger
+	Client      *asynq.Client
+	server      *asynq.Server
+	logger      *zerolog.Logger
+	emailClient *email.Client
 }
 
 func NewJobService(logger *zerolog.Logger, cfg *config.Config) *JobService {
@@ -28,13 +32,29 @@ func NewJobService(logger *zerolog.Logger, cfg *config.Config) *JobService {
 				"default":  3, // Default priority for most emails
 				"low":      1, // Lower priority for non-urgent emails
 			},
+			ErrorHandler: asynq.ErrorHandlerFunc(func(ctx context.Context, task *asynq.Task, err error) {
+				retried, _ := asynq.GetRetryCount(ctx)
+				maxRetry, _ := asynq.GetMaxRetry(ctx)
+				taskID, _ := asynq.GetTaskID(ctx)
+				evt := logger.Error().Err(err).
+					Str("task_id", taskID).
+					Str("task_type", task.Type()).
+					Int("retry", retried).
+					Int("max_retry", maxRetry)
+				if retried >= maxRetry {
+					evt.Bool("dead_letter", true).Msg("background task exhausted retries")
+					return
+				}
+				evt.Msg("background task failed; scheduling retry")
+			}),
 		},
 	)
 
 	return &JobService{
-		Client: client,
-		server: server,
-		logger: logger,
+		Client:      client,
+		server:      server,
+		logger:      logger,
+		emailClient: email.NewClient(cfg, logger),
 	}
 }
 
@@ -52,7 +72,16 @@ func (j *JobService) Start() error {
 }
 
 func (j *JobService) Stop() {
+	if j == nil {
+		return
+	}
 	j.logger.Info().Msg("Stopping background job server")
-	j.server.Shutdown()
-	j.Client.Close()
+	if j.server != nil {
+		j.server.Shutdown()
+	}
+	if j.Client != nil {
+		if err := j.Client.Close(); err != nil {
+			j.logger.Warn().Err(err).Msg("failed to close asynq client")
+		}
+	}
 }

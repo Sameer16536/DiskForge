@@ -40,8 +40,8 @@ type HealthChecksConfig struct {
 // including a default maintenance log file at "logs/maintenance.log".
 func DefaultObservabilityConfig() *ObservabilityConfig {
 	return &ObservabilityConfig{
-		ServiceName: "boilerplate",
-		Environment: "development",
+		ServiceName: "diskforge",
+		Environment: "local",
 		Logging: LoggingConfig{
 			Level:              "info",
 			Format:             "json",
@@ -74,6 +74,14 @@ func (c *ObservabilityConfig) Validate() error {
 	}
 	if !validLevels[c.Logging.Level] {
 		return fmt.Errorf("invalid logging level: %s (must be one of: debug, info, warn, error)", c.Logging.Level)
+	}
+
+	// Validate log format
+	validFormats := map[string]bool{
+		"json": true, "console": true,
+	}
+	if !validFormats[c.Logging.Format] {
+		return fmt.Errorf("invalid logging format: %s (must be one of: json, console)", c.Logging.Format)
 	}
 
 	// Validate slow query threshold
