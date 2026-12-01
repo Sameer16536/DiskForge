@@ -4,8 +4,8 @@ import (
 	"io/fs"
 	"net/http"
 
-	"github.com/Sameer16536/go-boilerplate/internal/handler"
-	"github.com/Sameer16536/go-boilerplate/static"
+	"github.com/Sameer16536/diskforge/internal/handler"
+	"github.com/Sameer16536/diskforge/static"
 
 	"github.com/labstack/echo/v4"
 )

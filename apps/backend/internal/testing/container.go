@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Sameer16536/go-boilerplate/internal/config"
-	"github.com/Sameer16536/go-boilerplate/internal/database"
+	"github.com/Sameer16536/diskforge/internal/config"
+	"github.com/Sameer16536/diskforge/internal/database"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog"

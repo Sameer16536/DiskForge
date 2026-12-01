@@ -1,7 +1,7 @@
 package middleware
 
 import (
-	"github.com/Sameer16536/go-boilerplate/internal/server"
+	"github.com/Sameer16536/diskforge/internal/server"
 	"github.com/newrelic/go-agent/v3/newrelic"
 )
 

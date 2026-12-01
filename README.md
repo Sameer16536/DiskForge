@@ -69,7 +69,7 @@ bun install
 ### 2. Build & Start the Go Backend
 ```powershell
 cd apps/backend
-go build -o diskforge-server.exe ./cmd/go-boilerplate
+go build -o diskforge-server.exe ./cmd/diskforge
 .\diskforge-server.exe serve
 ```
 The backend binds locally to **`http://127.0.0.1:8080`** by default (Standalone Mode — no database or Redis needed).
@@ -92,16 +92,16 @@ Every core workflow can also be run directly from `apps/backend`:
 
 ```powershell
 # Analyze disk space and installed apps
-go run ./cmd/go-boilerplate analyze -path C:\ -top 25 -apps
+go run ./cmd/diskforge analyze -path C:\ -top 25 -apps
 
 # Scan .rar files for viruses with SHA-256
-go run ./cmd/go-boilerplate scan -path "D:\Downloads\Compressed" -rar-only -sha256
+go run ./cmd/diskforge scan -path "D:\Downloads\Compressed" -rar-only -sha256
 
 # Dry-run sequential RAR extract + delete + combine
-go run ./cmd/go-boilerplate extract -src "D:\Rars" -out "D:\Extracted" -combine "D:\Combined\all.bin" -delete -scan -dry-run
+go run ./cmd/diskforge extract -src "D:\Rars" -out "D:\Extracted" -combine "D:\Combined\all.bin" -delete -scan -dry-run
 
 # Live run (remove -dry-run)
-go run ./cmd/go-boilerplate extract -src "D:\Rars" -out "D:\Extracted" -combine "D:\Combined\all.bin" -delete -scan
+go run ./cmd/diskforge extract -src "D:\Rars" -out "D:\Extracted" -combine "D:\Combined\all.bin" -delete -scan
 ```
 
 ---

@@ -8,8 +8,8 @@ import (
 	"github.com/newrelic/go-agent/v3/integrations/nrpkgerrors"
 	"github.com/newrelic/go-agent/v3/newrelic"
 
-	"github.com/Sameer16536/go-boilerplate/internal/errs"
-	"github.com/Sameer16536/go-boilerplate/internal/server"
+	"github.com/Sameer16536/diskforge/internal/errs"
+	"github.com/Sameer16536/diskforge/internal/server"
 )
 
 type TracingMiddleware struct {

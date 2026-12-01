@@ -1,9 +1,9 @@
 package service
 
 import (
-	"github.com/Sameer16536/go-boilerplate/internal/lib/job"
-	"github.com/Sameer16536/go-boilerplate/internal/repository"
-	"github.com/Sameer16536/go-boilerplate/internal/server"
+	"github.com/Sameer16536/diskforge/internal/lib/job"
+	"github.com/Sameer16536/diskforge/internal/repository"
+	"github.com/Sameer16536/diskforge/internal/server"
 )
 
 // Services aggregates all domain services wired into the HTTP server and CLI.

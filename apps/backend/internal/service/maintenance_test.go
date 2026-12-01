@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Sameer16536/go-boilerplate/internal/config"
-	"github.com/Sameer16536/go-boilerplate/internal/logger"
+	"github.com/Sameer16536/diskforge/internal/config"
+	"github.com/Sameer16536/diskforge/internal/logger"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

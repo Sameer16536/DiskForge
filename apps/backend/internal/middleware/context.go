@@ -3,8 +3,8 @@ package middleware
 import (
 	"context"
 
-	"github.com/Sameer16536/go-boilerplate/internal/logger"
-	"github.com/Sameer16536/go-boilerplate/internal/server"
+	"github.com/Sameer16536/diskforge/internal/logger"
+	"github.com/Sameer16536/diskforge/internal/server"
 	"github.com/labstack/echo/v4"
 	"github.com/newrelic/go-agent/v3/newrelic"
 	"github.com/rs/zerolog"

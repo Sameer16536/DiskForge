@@ -3,8 +3,8 @@ package job
 import (
 	"context"
 
-	"github.com/Sameer16536/go-boilerplate/internal/config"
-	"github.com/Sameer16536/go-boilerplate/internal/lib/email"
+	"github.com/Sameer16536/diskforge/internal/config"
+	"github.com/Sameer16536/diskforge/internal/lib/email"
 	"github.com/hibiken/asynq"
 	"github.com/rs/zerolog"
 )

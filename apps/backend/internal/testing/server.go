@@ -3,9 +3,9 @@ package testing
 import (
 	"time"
 
-	"github.com/Sameer16536/go-boilerplate/internal/config"
-	"github.com/Sameer16536/go-boilerplate/internal/database"
-	"github.com/Sameer16536/go-boilerplate/internal/server"
+	"github.com/Sameer16536/diskforge/internal/config"
+	"github.com/Sameer16536/diskforge/internal/database"
+	"github.com/Sameer16536/diskforge/internal/server"
 	"github.com/rs/zerolog"
 )
 

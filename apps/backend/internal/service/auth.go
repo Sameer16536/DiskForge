@@ -1,7 +1,7 @@
 package service
 
 import (
-	"github.com/Sameer16536/go-boilerplate/internal/server"
+	"github.com/Sameer16536/diskforge/internal/server"
 
 	"github.com/clerk/clerk-sdk-go/v2"
 )

@@ -1,4 +1,4 @@
-module github.com/Sameer16536/go-boilerplate
+module github.com/Sameer16536/diskforge
 
 go 1.24.5
 

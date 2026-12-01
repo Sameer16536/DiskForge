@@ -7,7 +7,7 @@ import (
 	"io/fs"
 	"time"
 
-	"github.com/Sameer16536/go-boilerplate/internal/config"
+	"github.com/Sameer16536/diskforge/internal/config"
 
 	"github.com/jackc/pgx/v5"
 	tern "github.com/jackc/tern/v2/migrate"

@@ -3,10 +3,10 @@ package router
 import (
 	"net/http"
 
-	"github.com/Sameer16536/go-boilerplate/internal/handler"
-	"github.com/Sameer16536/go-boilerplate/internal/middleware"
-	"github.com/Sameer16536/go-boilerplate/internal/server"
-	"github.com/Sameer16536/go-boilerplate/internal/service"
+	"github.com/Sameer16536/diskforge/internal/handler"
+	"github.com/Sameer16536/diskforge/internal/middleware"
+	"github.com/Sameer16536/diskforge/internal/server"
+	"github.com/Sameer16536/diskforge/internal/service"
 	"github.com/labstack/echo/v4"
 	echoMiddleware "github.com/labstack/echo/v4/middleware"
 	"golang.org/x/time/rate"

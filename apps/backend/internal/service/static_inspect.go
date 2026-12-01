@@ -17,7 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Sameer16536/go-boilerplate/internal/validation"
+	"github.com/Sameer16536/diskforge/internal/validation"
 )
 
 const maxStaticInspectBytes = 25 * 1024 * 1024 // 25 MiB in-memory cap for safety

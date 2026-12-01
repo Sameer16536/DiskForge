@@ -12,14 +12,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Sameer16536/go-boilerplate/internal/config"
-	"github.com/Sameer16536/go-boilerplate/internal/database"
-	"github.com/Sameer16536/go-boilerplate/internal/handler"
-	"github.com/Sameer16536/go-boilerplate/internal/logger"
-	"github.com/Sameer16536/go-boilerplate/internal/repository"
-	"github.com/Sameer16536/go-boilerplate/internal/router"
-	"github.com/Sameer16536/go-boilerplate/internal/server"
-	"github.com/Sameer16536/go-boilerplate/internal/service"
+	"github.com/Sameer16536/diskforge/internal/config"
+	"github.com/Sameer16536/diskforge/internal/database"
+	"github.com/Sameer16536/diskforge/internal/handler"
+	"github.com/Sameer16536/diskforge/internal/logger"
+	"github.com/Sameer16536/diskforge/internal/repository"
+	"github.com/Sameer16536/diskforge/internal/router"
+	"github.com/Sameer16536/diskforge/internal/server"
+	"github.com/Sameer16536/diskforge/internal/service"
 	"github.com/rs/zerolog"
 )
 

@@ -1,8 +1,8 @@
 package handler
 
 import (
-	"github.com/Sameer16536/go-boilerplate/internal/server"
-	"github.com/Sameer16536/go-boilerplate/internal/service"
+	"github.com/Sameer16536/diskforge/internal/server"
+	"github.com/Sameer16536/diskforge/internal/service"
 )
 
 // Handlers aggregates all HTTP route handlers registered on the Echo router.

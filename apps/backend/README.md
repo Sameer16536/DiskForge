@@ -1,6 +1,6 @@
-# Go Boilerplate Backend
+# DiskForge Backend
 
-A production-ready Go backend service built with Echo framework, featuring clean architecture, comprehensive middleware, and modern DevOps practices.
+Local-first Go backend service built with Echo framework for storage analysis, junk cleanup, sequential `.rar` extraction/syncing, and virus/static inspection.
 
 ## Architecture Overview
 
@@ -8,7 +8,7 @@ This backend follows clean architecture principles with clear separation of conc
 
 ```
 backend/
-├── cmd/go-boilerplate/        # Application entry point
+├── cmd/diskforge/             # Application entry point (serve, analyze, scan, extract)
 ├── internal/                  # Private application code
 │   ├── config/               # Configuration management
 │   ├── database/             # Database connections and migrations

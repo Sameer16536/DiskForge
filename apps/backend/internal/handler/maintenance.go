@@ -10,10 +10,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Sameer16536/go-boilerplate/internal/errs"
-	"github.com/Sameer16536/go-boilerplate/internal/server"
-	"github.com/Sameer16536/go-boilerplate/internal/service"
-	"github.com/Sameer16536/go-boilerplate/internal/validation"
+	"github.com/Sameer16536/diskforge/internal/errs"
+	"github.com/Sameer16536/diskforge/internal/server"
+	"github.com/Sameer16536/diskforge/internal/service"
+	"github.com/Sameer16536/diskforge/internal/validation"
 	"github.com/labstack/echo/v4"
 )
 

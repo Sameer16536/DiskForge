@@ -105,39 +105,45 @@ func defaultConfig() *Config {
 	}
 }
 
-// mapEnvKey maps BOILERPLATE_* environment variables into koanf dot paths while
-// preserving snake_case field names (e.g. BOILERPLATE_SERVER_READ_TIMEOUT -> server.read_timeout).
-func mapEnvKey(s string) string {
-	key := strings.ToLower(strings.TrimPrefix(s, "BOILERPLATE_"))
-	for _, prefix := range []string{
-		"observability_health_checks_",
-		"observability_new_relic_",
-		"observability_logging_",
-		"observability_",
-		"integration_",
-		"database_",
-		"primary_",
-		"server_",
-		"redis_",
-		"auth_",
-	} {
-		if strings.HasPrefix(key, prefix) {
-			dotPrefix := strings.ReplaceAll(strings.TrimSuffix(prefix, "_"), "_", ".") + "."
-			return dotPrefix + strings.TrimPrefix(key, prefix)
+// mapEnvKey maps DISKFORGE_* (or legacy BOILERPLATE_*) environment variables into koanf dot paths
+// while preserving snake_case field names (e.g. DISKFORGE_SERVER_READ_TIMEOUT -> server.read_timeout).
+func mapEnvKey(prefix string) func(string) string {
+	return func(s string) string {
+		key := strings.ToLower(strings.TrimPrefix(s, prefix))
+		for _, section := range []string{
+			"observability_health_checks_",
+			"observability_new_relic_",
+			"observability_logging_",
+			"observability_",
+			"integration_",
+			"database_",
+			"primary_",
+			"server_",
+			"redis_",
+			"auth_",
+		} {
+			if strings.HasPrefix(key, section) {
+				dotPrefix := strings.ReplaceAll(strings.TrimSuffix(section, "_"), "_", ".") + "."
+				return dotPrefix + strings.TrimPrefix(key, section)
+			}
 		}
+		return key
 	}
-	return key
 }
 
-// LoadConfig loads configuration from BOILERPLATE_* environment variables (and .env if present),
-// overlays them onto local-friendly defaults, validates all required fields, and returns the Config.
+// LoadConfig loads configuration from DISKFORGE_* environment variables (with legacy BOILERPLATE_*
+// fallback and .env if present), overlays them onto local-friendly defaults, validates all
+// required fields, and returns the Config.
 func LoadConfig() (*Config, error) {
 	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("load .env file: %w", err)
 	}
 
 	k := koanf.New(".")
-	if err := k.Load(env.Provider("BOILERPLATE_", ".", mapEnvKey), nil); err != nil {
+	if err := k.Load(env.Provider("BOILERPLATE_", ".", mapEnvKey("BOILERPLATE_")), nil); err != nil {
+		return nil, fmt.Errorf("load legacy environment config: %w", err)
+	}
+	if err := k.Load(env.Provider("DISKFORGE_", ".", mapEnvKey("DISKFORGE_")), nil); err != nil {
 		return nil, fmt.Errorf("load environment config: %w", err)
 	}
 

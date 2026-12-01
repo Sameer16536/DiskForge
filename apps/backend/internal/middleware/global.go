@@ -6,9 +6,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Sameer16536/go-boilerplate/internal/errs"
-	"github.com/Sameer16536/go-boilerplate/internal/server"
-	"github.com/Sameer16536/go-boilerplate/internal/sqlerr"
+	"github.com/Sameer16536/diskforge/internal/errs"
+	"github.com/Sameer16536/diskforge/internal/server"
+	"github.com/Sameer16536/diskforge/internal/sqlerr"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 	"github.com/rs/zerolog"

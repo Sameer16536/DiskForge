@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/Sameer16536/go-boilerplate/internal/config"
-	loggerConfig "github.com/Sameer16536/go-boilerplate/internal/logger"
+	"github.com/Sameer16536/diskforge/internal/config"
+	loggerConfig "github.com/Sameer16536/diskforge/internal/logger"
 	pgxzero "github.com/jackc/pgx-zerolog"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"

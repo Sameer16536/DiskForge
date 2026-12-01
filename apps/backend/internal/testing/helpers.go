@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Sameer16536/go-boilerplate/internal/server"
+	"github.com/Sameer16536/diskforge/internal/server"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
