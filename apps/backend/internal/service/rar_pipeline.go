@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -93,17 +95,18 @@ type DiscoverRarReport struct {
 
 // ExtractRequest configures a sequential extract-verify-delete-combine pipeline run.
 type ExtractRequest struct {
-	SourceDir          string   `json:"source_dir,omitempty"`
-	SourceFiles        []string `json:"source_files,omitempty"`
-	OutputDir          string   `json:"output_dir"`
-	CombineFilePath    string   `json:"combine_file_path,omitempty"`
-	DeleteAfterExtract bool     `json:"delete_after_extract"`
-	ScanBeforeExtract  bool     `json:"scan_before_extract"`
-	DryRun             bool     `json:"dry_run"`
-	UnrarPath          string   `json:"unrar_path,omitempty"`
-	ScannerPath        string   `json:"scanner_path,omitempty"`
-	Password           string   `json:"password,omitempty"`
-	TrustedHashes      []string `json:"trusted_hashes,omitempty"`
+	SourceDir           string   `json:"source_dir,omitempty"`
+	SourceFiles         []string `json:"source_files,omitempty"`
+	OutputDir           string   `json:"output_dir"`
+	CombineFilePath     string   `json:"combine_file_path,omitempty"`
+	DeleteAfterExtract  bool     `json:"delete_after_extract"`
+	RollingVolumeDelete bool     `json:"rolling_volume_delete,omitempty"`
+	ScanBeforeExtract   bool     `json:"scan_before_extract"`
+	DryRun              bool     `json:"dry_run"`
+	UnrarPath           string   `json:"unrar_path,omitempty"`
+	ScannerPath         string   `json:"scanner_path,omitempty"`
+	Password            string   `json:"password,omitempty"`
+	TrustedHashes       []string `json:"trusted_hashes,omitempty"`
 }
 
 // Validate checks required directories/files and ensures OutputDir is distinct from SourceDir
@@ -523,38 +526,49 @@ func (p *RarPipelineService) processGroup(
 		_ = os.RemoveAll(stageDir)
 	}()
 
-	if err := runExtractor(ctx, extractorPath, extractorKind, g.EntryArchive, stageDir, req.Password); err != nil {
-		res.Error = err.Error()
-		p.logger.Error().Err(err).Str("group", g.GroupName).Str("archive", g.EntryArchive).Msg("archive extraction failed; keeping source archive")
+	var deletedVols []bool
+	var rollingFreed int64
+	var extractErr error
+	if req.DeleteAfterExtract && req.RollingVolumeDelete && extractorKind == "unrar" && len(g.AllVolumes) > 1 {
+		deletedVols, rollingFreed, extractErr = p.runUnrarWithRollingDelete(ctx, extractorPath, g.AllVolumes, stageDir, req.Password)
+	} else {
+		extractErr = runExtractor(ctx, extractorPath, extractorKind, g.EntryArchive, stageDir, req.Password)
+	}
+	if extractErr != nil {
+		res.FreedBytes = rollingFreed
+		res.Error = extractErr.Error()
+		p.logger.Error().Err(extractErr).Str("group", g.GroupName).Str("archive", g.EntryArchive).Msg("archive extraction failed; keeping remaining source archive(s)")
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 
 	stagedFiles, err := collectSafeStagedFiles(stageDir)
 	if err != nil {
+		res.FreedBytes = rollingFreed
 		res.Error = err.Error()
-		p.logger.Error().Err(err).Str("group", g.GroupName).Msg("extracted output verification failed; keeping source archive")
+		p.logger.Error().Err(err).Str("group", g.GroupName).Msg("extracted output verification failed; keeping remaining source archive(s)")
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
 	res.Extracted = true
 	res.ExtractedFilesCount = len(stagedFiles)
 
-	// Step 4: Delete source .rar volume(s) immediately after verified extraction to reclaim space.
+	// Step 4: Delete remaining source .rar volume(s) immediately after verified extraction.
 	if req.DeleteAfterExtract {
-		var freed int64
+		freed := rollingFreed
 		allDeleted := true
-		for _, vol := range g.AllVolumes {
-			st, statErr := os.Stat(vol)
-			if err := os.Remove(vol); err != nil {
+		for i, vol := range g.AllVolumes {
+			if i < len(deletedVols) && deletedVols[i] {
+				continue
+			}
+			removedSize, remErr := removeVolumeWithRetry(vol, 5, 50*time.Millisecond)
+			if remErr != nil {
 				allDeleted = false
-				p.logger.Error().Err(err).Str("volume", vol).Msg("failed to delete source RAR volume after extraction")
-				res.Error = fmt.Sprintf("extracted ok, but failed to delete %s: %v", vol, err)
+				p.logger.Error().Err(remErr).Str("volume", vol).Msg("failed to delete source RAR volume after extraction")
+				res.Error = fmt.Sprintf("extracted ok, but failed to delete %s: %v", vol, remErr)
 				break
 			}
-			if statErr == nil {
-				freed += st.Size()
-			}
+			freed += removedSize
 		}
 		res.FreedBytes = freed
 		res.Deleted = allDeleted
@@ -866,7 +880,7 @@ func runExtractor(ctx context.Context, extractorPath, kind, archivePath, outputD
 		return err
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	cmdCtx, cancel := context.WithTimeout(ctx, 4*time.Hour)
 	defer cancel()
 
 	var args []string
@@ -899,6 +913,149 @@ func runExtractor(ctx context.Context, extractorPath, kind, archivePath, outputD
 		return fmt.Errorf("%s failed for %q: %w (output: %s)", filepath.Base(extractorPath), archivePath, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// runUnrarWithRollingDelete streams UnRAR.exe stdout and deletes each completed
+// .partN.rar volume immediately as UnRAR advances to "Extracting from <next_volume>",
+// keeping peak disk usage bounded to roughly one volume instead of the entire set.
+func (p *RarPipelineService) runUnrarWithRollingDelete(
+	ctx context.Context,
+	extractorPath string,
+	volumes []string,
+	outputDir string,
+	password string,
+) ([]bool, int64, error) {
+	entryArchive := volumes[0]
+	if err := validateCLIArg(entryArchive, "archive_path", true); err != nil {
+		return nil, 0, err
+	}
+
+	cmdCtx, cancel := context.WithTimeout(ctx, 4*time.Hour)
+	defer cancel()
+
+	args := []string{"x", "-o+", "-y"}
+	if password != "" {
+		args = append(args, "-p"+password)
+	} else {
+		args = append(args, "-p-")
+	}
+	destWithSlash := outputDir
+	if !strings.HasSuffix(destWithSlash, string(os.PathSeparator)) {
+		destWithSlash += string(os.PathSeparator)
+	}
+	args = append(args, "--", entryArchive, destWithSlash)
+
+	cmd := exec.CommandContext(cmdCtx, extractorPath, args...)
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &limitedBuffer{buf: &stderrBuf, limit: 8192}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, 0, fmt.Errorf("create UnRAR stdout pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, 0, fmt.Errorf("start UnRAR: %w", err)
+	}
+
+	volIndex := make(map[string]int, len(volumes))
+	for i, v := range volumes {
+		if abs, absErr := filepath.Abs(v); absErr == nil {
+			volIndex[strings.ToLower(filepath.Clean(abs))] = i
+		}
+		volIndex[strings.ToLower(filepath.Clean(v))] = i
+	}
+	deletedVols := make([]bool, len(volumes))
+	var rollingFreed int64
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Split(scanCRLFOrLF)
+	var lastLines []string
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		lastLines = append(lastLines, line)
+		if len(lastLines) > 10 {
+			lastLines = lastLines[1:]
+		}
+		if strings.HasPrefix(line, "Extracting from ") {
+			volPath := strings.TrimSpace(strings.TrimPrefix(line, "Extracting from "))
+			if idx, ok := volIndex[strings.ToLower(filepath.Clean(volPath))]; ok && idx > 0 {
+				for i := 0; i < idx; i++ {
+					if deletedVols[i] {
+						continue
+					}
+					removedSize, remErr := removeVolumeWithRetry(volumes[i], 6, 75*time.Millisecond)
+					if remErr == nil {
+						deletedVols[i] = true
+						rollingFreed += removedSize
+						p.logger.Info().
+							Str("operation", "rar_rolling_delete").
+							Str("volume", volumes[i]).
+							Str("freed", FormatBytes(removedSize)).
+							Msg("reclaimed completed RAR volume mid-extraction")
+					} else {
+						p.logger.Warn().
+							Err(remErr).
+							Str("volume", volumes[i]).
+							Msg("could not delete completed RAR volume mid-extraction; will retry after extraction finishes")
+					}
+				}
+			}
+		}
+	}
+
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+	if waitErr != nil || scanErr != nil {
+		errDetail := strings.TrimSpace(stderrBuf.String())
+		if errDetail == "" && len(lastLines) > 0 {
+			errDetail = strings.Join(lastLines, " | ")
+		}
+		if waitErr != nil {
+			return deletedVols, rollingFreed, fmt.Errorf("%s failed for %q: %w (output: %s)", filepath.Base(extractorPath), entryArchive, waitErr, errDetail)
+		}
+		return deletedVols, rollingFreed, fmt.Errorf("read UnRAR output for %q: %w", entryArchive, scanErr)
+	}
+
+	return deletedVols, rollingFreed, nil
+}
+
+func scanCRLFOrLF(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\n' || data[i] == '\r' {
+			return i + 1, data[:i], nil
+		}
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
+func removeVolumeWithRetry(vol string, attempts int, delay time.Duration) (int64, error) {
+	st, statErr := os.Stat(vol)
+	var size int64
+	if statErr == nil {
+		size = st.Size()
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if err := os.Remove(vol); err == nil {
+			return size, nil
+		} else {
+			lastErr = err
+		}
+		if i < attempts-1 {
+			time.Sleep(delay)
+		}
+	}
+	return 0, lastErr
 }
 
 func collectSafeStagedFiles(stageDir string) ([]string, error) {

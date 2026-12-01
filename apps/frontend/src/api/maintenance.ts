@@ -264,6 +264,7 @@ export interface ExtractRequest {
   output_dir: string;
   combine_file_path?: string;
   delete_after_extract: boolean;
+  rolling_volume_delete?: boolean;
   scan_before_extract: boolean;
   dry_run: boolean;
   unrar_path?: string;
@@ -392,7 +393,7 @@ export async function runRarPipeline(
   const { data } = await api.post<ExtractReport>(
     "/api/v1/rar/extract",
     payload,
-    { signal, timeout: 1_800_000 },
+    { signal, timeout: 14_400_000 },
   );
   return data;
 }

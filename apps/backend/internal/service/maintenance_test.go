@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -209,4 +211,54 @@ func TestMaintenanceLogFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, strings.Contains(string(data), "maintenance log entry"))
 	assert.False(t, strings.Contains(string(data), "\x1b["), "log file must contain pure JSON lines, not ANSI escape codes")
+}
+
+func TestRollingVolumeDeleteWithRealUnRAR(t *testing.T) {
+	rarExe := `C:\Program Files\WinRAR\Rar.exe`
+	unrarExe := `C:\Program Files\WinRAR\UnRAR.exe`
+	if _, err := os.Stat(rarExe); err != nil {
+		t.Skip("Rar.exe not installed")
+	}
+	if _, err := os.Stat(unrarExe); err != nil {
+		t.Skip("UnRAR.exe not installed")
+	}
+
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	outDir := filepath.Join(tmp, "out")
+	require.NoError(t, os.MkdirAll(srcDir, 0o755))
+
+	payload := make([]byte, 3*1024*1024)
+	_, err := rand.Read(payload)
+	require.NoError(t, err)
+	origFile := filepath.Join(srcDir, "payload.bin")
+	require.NoError(t, os.WriteFile(origFile, payload, 0o644))
+
+	cmd := exec.Command(rarExe, "a", "-v1024k", "-ep1", filepath.Join(srcDir, "dataset.rar"), origFile)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	require.NoError(t, os.Remove(origFile))
+
+	nop := zerolog.Nop()
+	pipeline := NewRarPipelineService(&nop, nil)
+	report, err := pipeline.Run(context.Background(), ExtractRequest{
+		SourceDir:           srcDir,
+		OutputDir:           outDir,
+		DeleteAfterExtract:  true,
+		RollingVolumeDelete: true,
+		ScanBeforeExtract:   false,
+		UnrarPath:           unrarExe,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, report.ExtractedGroups)
+	require.Equal(t, 1, report.DeletedGroups)
+	require.Greater(t, report.TotalFreedBytes, int64(3*1024*1024))
+
+	extracted, err := os.ReadFile(filepath.Join(outDir, "payload.bin"))
+	require.NoError(t, err)
+	assert.Equal(t, payload, extracted)
+
+	remaining, err := os.ReadDir(srcDir)
+	require.NoError(t, err)
+	assert.Empty(t, remaining)
 }

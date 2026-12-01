@@ -41,6 +41,7 @@ export function RarPipelineTab({ prefillTarget }: RarPipelineTabProps) {
   const [combineFile, setCombineFile] = useState("");
   const [password, setPassword] = useState("");
   const [deleteAfter, setDeleteAfter] = useState(true);
+  const [rollingDelete, setRollingDelete] = useState(true);
   const [scanBefore, setScanBefore] = useState(true);
   const [dryRun, setDryRun] = useState(true);
 
@@ -197,6 +198,7 @@ export function RarPipelineTab({ prefillTarget }: RarPipelineTabProps) {
           output_dir: outputDir.trim(),
           combine_file_path: combineFile.trim() || undefined,
           delete_after_extract: deleteAfter,
+          rolling_volume_delete: deleteAfter && rollingDelete,
           scan_before_extract: scanBefore,
           dry_run: dryRun,
           password: password || undefined,
@@ -494,6 +496,21 @@ export function RarPipelineTab({ prefillTarget }: RarPipelineTabProps) {
               />
               Delete .rar after verified extract
             </label>
+
+            {deleteAfter && (
+              <label
+                className="flex items-center gap-2"
+                title="Deletes each completed .partN.rar volume immediately as UnRAR moves to the next part, keeping peak free space near 1 volume size"
+              >
+                <input
+                  type="checkbox"
+                  checked={rollingDelete}
+                  onChange={(e) => setRollingDelete(e.target.checked)}
+                  className="h-4 w-4 rounded border-[#252B37] bg-[#0B0D12] text-amber-500"
+                />
+                Rolling delete per .part (low-storage mode)
+              </label>
+            )}
 
             <label className="flex items-center gap-2">
               <input
